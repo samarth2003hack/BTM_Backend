@@ -90,12 +90,11 @@ namespace EMSAPI.Controllers
                 var jc = await QueryOne(@"
                     SELECT j.MTransNo, j.JobCardNo, j.PartNo, j.GradeNo, j.Grade, j.Qty, j.SubscID,
                            ISNULL(j.DieNo, 0) AS DieNo,
-                           p.PartCode, LTRIM(RTRIM(ISNULL(r.DieType, ''))) AS DieType,
+                           p.PartCode,
                            (SELECT COUNT(*) FROM dbo.JobCardEntry e
                              WHERE e.MTransNo = j.MTransNo AND e.DeleteStatus = 'N') AS EntryCount
                       FROM dbo.JobCardMst j WITH (UPDLOCK, ROWLOCK)
                       LEFT JOIN dbo.PartMaster p      ON p.MTransNo = j.PartNo
-                      LEFT JOIN dbo.RoutingChartMst r ON r.MTransNo = j.RouteNo
                      WHERE j.MTransNo = @M AND j.DeleteStatus = 'N'",
                     Int("@M", r.MTransNo));
                 if (jc == null) return NotFoundResult("Job card not found.");
@@ -138,7 +137,7 @@ namespace EMSAPI.Controllers
                       FROM dbo.MachineMst WHERE SubscID = @S AND DeleteStatus = 'N'",
                     Int("@S", subscID))).ToDictionary(m => I(m, "MTransNo"));
                 var dies = (await Query(@"
-                    SELECT d.MTransNo, d.PartNo, d.GradeNo, LTRIM(RTRIM(ISNULL(d.DieType, ''))) AS DieType,
+                    SELECT d.MTransNo, d.PartNo, d.GradeNo,
                            ISNULL(d.MaxQty, 0) AS MaxQty, ISNULL(d.OpeningQty, 0) AS OpeningQty,
                            COALESCE(NULLIF(di.PartCode, ''), NULLIF(d.DieCode, ''), p.PartCode, CONCAT('Die ', d.MTransNo)) AS DieCode,
                            ISNULL((SELECT SUM(e.Qty) FROM dbo.JobCardEntry e
