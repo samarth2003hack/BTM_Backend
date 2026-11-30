@@ -24,13 +24,16 @@ namespace EMSAPI.Controllers
 
         /// <summary>Every sheet, latest month first (headers and figures only).</summary>
         [HttpGet("GetList/{subscID}")]
-        public async Task<IActionResult> GetList(int subscID)
+        public async Task<IActionResult> GetList(int subscID, [FromQuery] string? SheetType = null)
         {
             if (subscID <= 0) return BadRequestResult("Invalid Subscription.");
             try
             {
                 var data = await MaintenanceData.LoadAsync(db, subscID);
-                var rows = data.Sheets.Select(s => data.DecorateSheet(s, false))
+                // SQL 87: ?SheetType=M (PM Check Sheet) | P (Half-Yearly / Yearly PM); absent = all.
+                var type = (SheetType ?? "").Trim().ToUpperInvariant();
+                var rows = data.Sheets.Where(s => type == "" || s.SheetType == type)
+                    .Select(s => data.DecorateSheet(s, false))
                     .OrderByDescending(s => s.PeriodKey, StringComparer.Ordinal)
                     .ThenBy(s => s.MachineCode, StringComparer.Ordinal).ToList();
                 return OkResult(rows, rows.Count > 0 ? "Data found." : "No records found.");
@@ -59,8 +62,10 @@ namespace EMSAPI.Controllers
         /// { existingId, sheetNo } instead when that month is already open.
         /// </summary>
         [HttpGet("GetTemplate")]
-        public async Task<IActionResult> GetTemplate([FromQuery] int MachineNo, [FromQuery] int Year, [FromQuery] int Month)
+        public async Task<IActionResult> GetTemplate([FromQuery] int MachineNo, [FromQuery] int Year, [FromQuery] int Month,
+            [FromQuery] string? SheetType = null)
         {
+            var type = SheetType == "P" ? "P" : "M";   // SQL 87
             try
             {
                 var subscID = await SubscOfAsync("MachineMst", MachineNo);
@@ -68,11 +73,17 @@ namespace EMSAPI.Controllers
                 if (Year < 2000 || Year > 2100 || Month < 1 || Month > 12) return ConflictResult("Select the month.");
                 var data = await MaintenanceData.LoadAsync(db, subscID);
                 var mc = data.LiveMachine(MachineNo)!;
-                var existing = data.Sheets.FirstOrDefault(s => s.MachineNo == MachineNo && s.Year == Year && s.Month == Month);
+                var existing = data.Sheets.FirstOrDefault(s => s.MachineNo == MachineNo && s.Year == Year && s.Month == Month
+                                                            && s.SheetType == type);
                 if (existing != null) return OkResult(new { existingId = existing.No, sheetNo = existing.SheetNo });
                 var cl = data.ChecklistOfMachine(MachineNo);
                 if (cl == null)
                     return ConflictResult("No active PM checklist covers " + mc.Code + ". Add it in PM Checklist Master first.");
+                var due = data.PointsDueFor(cl, MachineNo, Year, Month, type);
+                if (due.Count == 0)
+                    return ConflictResult(type == "P"
+                        ? "No half-yearly or yearly check point of " + mc.Code + " is due in " + MaintRules.PeriodLabel(Year, Month) + "."
+                        : "The checklist of " + mc.Code + " has no daily, weekly or monthly check point.");
                 return OkResult(new
                 {
                     existingId = 0,
@@ -87,7 +98,8 @@ namespace EMSAPI.Controllers
                     year = Year,
                     month = Month,
                     periodLabel = MaintRules.PeriodLabel(Year, Month),
-                    points = data.PointsDueFor(cl, MachineNo, Year, Month),
+                    sheetType = type,
+                    points = due,
                     idleDays = MaintenanceData.SundaysOf(Year, Month)
                 });
             }
@@ -114,6 +126,7 @@ namespace EMSAPI.Controllers
                 var today = MaintRules.Today;
                 int machineNo, y, m;
                 List<PMDuePoint> points;
+                var type = dto.SheetType == "P" ? "P" : "M";   // SQL 87
 
                 if (isUpdate)
                 {
@@ -121,6 +134,7 @@ namespace EMSAPI.Controllers
                     if (sheet == null) return ConflictResult("Check sheet not found.");
                     if (sheet.DeptSupBy is > 0) return ConflictResult("This check sheet is approved and locked.");
                     machineNo = sheet.MachineNo; y = sheet.Year; m = sheet.Month;
+                    type = sheet.SheetType;
                     points = sheet.Points.Select(p => new PMDuePoint
                     {
                         PointNo = p.PointNo, SlNo = p.SlNo, CheckPoint = p.CheckPoint, Frequency = p.Frequency, Category = p.Category
@@ -133,11 +147,11 @@ namespace EMSAPI.Controllers
                     if (mc == null) return ConflictResult("Select a machine.");
                     if (y < 2000 || y > 2100 || m < 1 || m > 12) return ConflictResult("Select the month.");
                     if (MaintRules.MonthStart(y, m) > today) return ConflictResult("A check sheet cannot be opened for a future month.");
-                    if (data.Sheets.Any(s => s.MachineNo == machineNo && s.Year == y && s.Month == m))
+                    if (data.Sheets.Any(s => s.MachineNo == machineNo && s.Year == y && s.Month == m && s.SheetType == type))
                         return OkResult("duplicate fields", "duplicate fields");
                     var cl = data.ChecklistOfMachine(machineNo);
                     if (cl == null) return ConflictResult("No active PM checklist covers " + mc.Code + ".");
-                    points = data.PointsDueFor(cl, machineNo, y, m);
+                    points = data.PointsDueFor(cl, machineNo, y, m, type);
                 }
 
                 var dim = DateTime.DaysInMonth(y, m);
@@ -237,7 +251,8 @@ namespace EMSAPI.Controllers
                     SystemIP = ClientIp,
                     UserNo = dto.UserNo,
                     SubscID = dto.SubscID,
-                    Status = isUpdate ? "Update" : "Insert"
+                    Status = isUpdate ? "Update" : "Insert",
+                    SheetType = type
                 });
                 return SaveReply(result);
             }

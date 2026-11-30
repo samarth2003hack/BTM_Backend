@@ -203,6 +203,7 @@ namespace EMSAPI.Controllers
                         x.BillQty, x.RecQty, x.AccQty, x.RejQty, x.RewQty, x.AODQty,
                         x.InspRemarks, x.RejReason, x.Store, x.Location, x.ItemRemarks,
                         x.OAYear, x.OANo, x.OAID,
+                        x.QCRequired,                    // SQL 85
                         // PartMaster.MfrLicNo = 'Y' is the legacy "heat no
                         // required" flag; SP_GRNNCDtl enforces the same one.
                         MfrLicNo = db.PartMaster
@@ -234,6 +235,8 @@ namespace EMSAPI.Controllers
                     l.BillQty, l.RecQty, l.AccQty, l.RejQty, l.RewQty, l.AODQty,
                     l.InspRemarks, l.RejReason, l.Store, l.Location, l.ItemRemarks,
                     l.OAYear, l.OANo, l.OAID,
+                    // SQL 85: 'N' = the part needs no inspection; the line is already accepted.
+                    QCRequired = l.QCRequired == "N" ? "N" : "Y",
                     HeatYN = (l.MfrLicNo ?? "").Trim().ToUpper() == "Y" ? "Y" : "N",
                     NCRejectQty = nc.Where(n => n.GRNTransSlNo == l.TransSlNo && n.NCType == "Reject").Sum(n => n.Qty),
                     NCReworkQty = nc.Where(n => n.GRNTransSlNo == l.TransSlNo && n.NCType == "Rework").Sum(n => n.Qty),
@@ -268,6 +271,9 @@ namespace EMSAPI.Controllers
 
             try
             {
+                var noQcErr = await NoQcLineError(dto.TransSlNo, dto.RejQty, dto.RewQty, dto.AODQty, dto.Status == "Clear");
+                if (noQcErr != null) return ConflictResult(noQcErr);
+
                 dto.SystemIP   = ClientIp;
                 dto.ModifiedOn = DateTime.Now;
                 var result = await db.CallGRNInspDtlSP(dto);
@@ -436,6 +442,23 @@ namespace EMSAPI.Controllers
         /// and every non-conforming quantity backed by NC lines that add up to
         /// it. A refusal names the line and the shortfall.
         /// </summary>
+        /// <summary>
+        /// SQL 85: a receipt line of a part marked "Quality Inspection Required =
+        /// No" is accepted in full when the GRN is saved; the inspection may not
+        /// reject, rework, AOD or clear it. Returns the refusal, or null.
+        /// </summary>
+        private async Task<string?> NoQcLineError(int transSlNo, decimal? rej, decimal? rew, decimal? aod, bool clear)
+        {
+            var line = await db.GRNDtl.AsNoTracking()
+                .Where(x => x.TransSlNo == transSlNo && x.DeleteStatus == "N")
+                .Select(x => new { x.QCRequired, x.PartCode })
+                .FirstOrDefaultAsync();
+            if (line == null || line.QCRequired != "N") return null;
+            if (clear || (rej ?? 0) > 0 || (rew ?? 0) > 0 || (aod ?? 0) > 0)
+                return $"{line.PartCode} needs no quality inspection (Part Master), so its received quantity is accepted as it is.";
+            return null;
+        }
+
         [HttpPost("Post/{mTransNo}")]
         public async Task<IActionResult> Post(
             int mTransNo,
@@ -649,6 +672,18 @@ namespace EMSAPI.Controllers
                 if (dto.Lines.Any(l => !lineIds.Contains(l.TransSlNo)) ||
                     dto.NC.Any(n => !lineIds.Contains(n.GRNTransSlNo)))
                     return BadRequestResult("A receipt line sent is not on this GRN.");
+
+                // SQL 85: a line of a part that needs no inspection stays fully accepted.
+                foreach (var l in dto.Lines)
+                {
+                    var err = await NoQcLineError(l.TransSlNo, l.RejQty, l.RewQty, l.AODQty, false);
+                    if (err != null) return ConflictResult(err);
+                }
+                foreach (var n in dto.NC)
+                {
+                    var err = await NoQcLineError(n.GRNTransSlNo, 1, 0, 0, false);
+                    if (err != null) return ConflictResult(err);
+                }
 
                 var ncIds = dto.DeletedNC
                     .Concat(dto.NC.Where(n => n.TransSlNo > 0).Select(n => n.TransSlNo))

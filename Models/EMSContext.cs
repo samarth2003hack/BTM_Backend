@@ -4934,6 +4934,7 @@ namespace EMSAPI.Models
         new SqlParameter("@Status",       dto.Status),
         msg,
         new SqlParameter("@DieCode",      SqlDbType.VarChar, 30) { Value = (object?)dto.DieCode?.Trim()                         ?? DBNull.Value },
+        new SqlParameter("@DieItemNo",    SqlDbType.Int)      { Value = dto.DieItemNo is > 0 ? dto.DieItemNo : DBNull.Value },
     };
 
             await Database.ExecuteSqlRawAsync("""
@@ -4942,7 +4943,7 @@ namespace EMSAPI.Models
             @PartNo, @GradeNo, @DieType,
             @MaxQty, @OpeningQty, @Remarks, @LockStatus,
             @CreatedBy, @CreatedOn, @ModifiedBy, @ModifiedOn,
-            @DeleteReason, @SubscID, @Status, @Message OUTPUT, @DieCode = @DieCode
+            @DeleteReason, @SubscID, @Status, @Message OUTPUT, @DieCode = @DieCode, @DieItemNo = @DieItemNo
         """, p);
 
             return (id.Value == DBNull.Value ? 0 : Convert.ToInt32(id.Value),

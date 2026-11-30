@@ -52,6 +52,8 @@ namespace EMSAPI.Models
         public List<PMSheetEntryDto>? Entries { get; set; }
         public Dictionary<string, JsonElement>? PointRemarks { get; set; }
         public string? Remarks { get; set; }
+        /// <summary>SQL 87: 'M' PM Check Sheet (daily / weekly / monthly), 'P' Half-Yearly / Yearly PM. Insert only.</summary>
+        public string? SheetType { get; set; }
         public int UserNo { get; set; }
         public int SubscID { get; set; }
         public string? Status { get; set; }
@@ -134,6 +136,7 @@ namespace EMSAPI.Models
         public string? DeleteReason { get; set; }
         public int SubscID { get; set; }
         public string Status { get; set; } = "Insert";
+        public string SheetType { get; set; } = "M";   // SQL 87
     }
 
     public class SP_Breakdown
@@ -216,6 +219,8 @@ namespace EMSAPI.Models
         public int? MntSupBy { get; set; }
         public DateTime? MntSupOn { get; set; }
         public DateTime? CreatedOn { get; set; }
+        /// <summary>SQL 87: 'M' PM Check Sheet, 'P' Half-Yearly / Yearly PM.</summary>
+        public string SheetType { get; set; } = "M";
         public List<MntSheetPoint> Points { get; } = new();
         public List<MntEntry> Entries { get; } = new();
         public List<int> IdleDays { get; } = new();
@@ -336,6 +341,8 @@ namespace EMSAPI.Models
     {
         public int MTransNo { get; set; }
         public string SheetNo { get; set; } = "";
+        public string SheetType { get; set; } = "M";          // SQL 87
+        public string SheetTypeLabel { get; set; } = "";
         public int MachineNo { get; set; }
         public int ChecklistNo { get; set; }
         public string DocNo { get; set; } = "";
@@ -400,6 +407,7 @@ namespace EMSAPI.Models
     {
         public int MTransNo { get; set; }
         public string SheetNo { get; set; } = "";
+        public string SheetType { get; set; } = "M";          // SQL 87
         public int MachineNo { get; set; }
         public string MachineCode { get; set; } = "";
         public string MachineName { get; set; } = "";

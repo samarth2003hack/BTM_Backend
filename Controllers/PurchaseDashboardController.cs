@@ -246,6 +246,7 @@ namespace EMSAPI.Controllers
                     ),
                     grn AS (
                         SELECT m.MTransNo, m.DocDate, m.GRNType,
+                               ISNULL(m.QCverifyBy, '') AS QCverifyBy,   -- SQL 85: 'QC not required' = passed without inspection
                                (SELECT MIN(ISNULL(pd.DeleveryDate, po.DueDate))
                                   FROM dbo.GRNDtl gd
                                   JOIN dbo.POMst po ON po.MTransNo = m.TargetTransNo
@@ -293,7 +294,8 @@ namespace EMSAPI.Controllers
                       (SELECT COUNT(*) FROM grn)                                                  AS grns,
                       (SELECT COUNT(*) FROM grn WHERE grn.DueDate IS NOT NULL)                    AS grnsDue,
                       (SELECT COUNT(*) FROM grn WHERE grn.DueDate IS NOT NULL AND grn.DocDate <= grn.DueDate) AS grnsOnTime,
-                      (SELECT COUNT(*) FROM grn WHERE grn.GRNType IN ('Q', 'C'))                  AS inspections,
+                      (SELECT COUNT(*) FROM grn WHERE grn.GRNType IN ('Q', 'C')
+                                                  AND grn.QCverifyBy <> 'QC not required')               AS inspections,
                       (SELECT COUNT(*) FROM grn WHERE grn.GRNType IN ('Q', 'C') AND grn.NCLines > 0) AS ncGrns,
                       (SELECT COUNT(*) FROM grn WHERE grn.GRNType = 'C')                          AS ncClosed,
                       (SELECT COUNT(*) FROM dbo.StoreIssueMst m
@@ -400,6 +402,7 @@ namespace EMSAPI.Controllers
                          FROM dbo.GRNMst m
                         WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.LockStatus = 'Y'
                           AND m.GRNType IN ('Q', 'C') AND m.QCDate IS NOT NULL
+                          AND ISNULL(m.QCverifyBy, '') <> 'QC not required'                               -- SQL 85
                           AND m.DocDate BETWEEN @FromDate AND @AsOf AND m.QCDate >= m.DocDate)            AS grnToQc", P())).First();
 
                 double? Avg(string key) => cyc[key] is double v ? Math.Round(v, 1) : null;
@@ -495,6 +498,7 @@ namespace EMSAPI.Controllers
                             SELECT SUM(ISNULL(gd.RecQty, 0)) AS RecQty, SUM(ISNULL(gd.RejQty, 0)) AS RejQty
                             FROM dbo.GRNDtl gd
                             WHERE gd.MTransNo = m.MTransNo AND gd.DeleteStatus = 'N'
+                              AND ISNULL(gd.QCRequired, 'Y') <> 'N'   -- SQL 85: rejection % counts inspected lines only
                         ) q
                         WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.LockStatus = 'Y'
                           AND m.DocDate BETWEEN @FromDate AND @AsOf

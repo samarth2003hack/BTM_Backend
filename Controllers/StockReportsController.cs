@@ -584,7 +584,7 @@ namespace EMSAPI.Controllers
                                ISNULL(d.AccQty, 0) + ISNULL(d.AODQty, 0) AS Q, ISNULL(d.Rate, 0) AS Rate
                           FROM dbo.GRNDtl d
                           JOIN dbo.GRNMst m ON m.MTransNo = d.MTransNo AND m.DeleteStatus = 'N' AND m.LockStatus = 'Y'
-                                           AND m.GRNType IN ('Q', 'C')
+                                           AND (m.GRNType IN ('Q', 'C') OR d.QCRequired = 'N')   -- SQL 85
                          WHERE d.SubscID = @SubscID AND d.DeleteStatus = 'N' AND ISNULL(d.Rate, 0) > 0 AND m.DocDate <= @AsOf
                         UNION ALL
                         SELECT d.PartNo, LTRIM(RTRIM(d.Grade)), d.Qty, d.Rate

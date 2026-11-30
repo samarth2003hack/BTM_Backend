@@ -66,6 +66,10 @@ namespace EMSAPI.Models
         // above the PO quantity. 0 = no extra.
         public decimal? ExcessPct { get; set; }
 
+        // SQL 85: 'Y' = received goods go through Inward Inspection (GRN QC);
+        // 'N' = accepted into stock as soon as the GRN is confirmed.
+        public string? QCRequired { get; set; }
+
         public string? SystemIP { get; set; }
         public int? CreatedBy { get; set; }
         public DateTime? CreatedOn { get; set; }
@@ -139,6 +143,10 @@ namespace EMSAPI.Models
         // Extra allowed % on GRN (SQL 70). Saved by SP_PartMasterExcess after
         // SP_PartMaster; null keeps the stored value.
         public decimal? ExcessPct { get; set; }
+
+        // SQL 85: Quality Inspection Required, 'Y' / 'N'. Saved by
+        // SP_PartMasterQC after SP_PartMaster; null keeps the stored value.
+        public string? QCRequired { get; set; }
 
         public string? SystemIP { get; set; }
         public string LockStatus { get; set; } = "N";

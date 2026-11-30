@@ -148,7 +148,8 @@ namespace EMSAPI.Models
                 SELECT MachineNo, PointNo, DoneOn FROM dbo.PMOpeningDone WHERE SubscID = @S AND DeleteStatus = 'N';
 
                 SELECT MTransNo, SheetNo, MachineNo, ChecklistNo, ISNULL(DocNo, ''), ISNULL(RevNo, ''), RevDate,
-                       [Year], [Month], ISNULL(Remarks, ''), DeptSupBy, DeptSupOn, MntSupBy, MntSupOn, CreatedOn
+                       [Year], [Month], ISNULL(Remarks, ''), DeptSupBy, DeptSupOn, MntSupBy, MntSupOn, CreatedOn,
+                       ISNULL(SheetType, 'M')
                   FROM dbo.PMSheetMst WHERE SubscID = @S AND DeleteStatus = 'N' ORDER BY MTransNo;
 
                 SELECT sp.MTransNo, sp.PointNo, sp.SlNo, sp.[CheckPoint], sp.Frequency, sp.Category, ISNULL(sp.Remarks, '')
@@ -233,7 +234,8 @@ namespace EMSAPI.Models
                     DocNo = Str(r, 4), RevNo = Str(r, 5), RevDate = Date(r, 6),
                     Year = Convert.ToInt32(r.GetValue(7)), Month = Convert.ToInt32(r.GetValue(8)),
                     Remarks = Str(r, 9), DeptSupBy = Int(r, 10), DeptSupOn = Date(r, 11),
-                    MntSupBy = Int(r, 12), MntSupOn = Date(r, 13), CreatedOn = Date(r, 14)
+                    MntSupBy = Int(r, 12), MntSupOn = Date(r, 13), CreatedOn = Date(r, 14),
+                    SheetType = Str(r, 15) == "P" ? "P" : "M"
                 };
                 data.Sheets.Add(s);
                 shById[s.No] = s;
@@ -388,19 +390,27 @@ namespace EMSAPI.Models
             return best;
         }
 
+        /// <summary>Sheet type label (SQL 87).</summary>
+        public static string SheetTypeLabel(string type) => type == "P" ? "Half-Yearly / Yearly PM" : "PM Check Sheet";
+
         /// <summary>
         /// The checklist points that belong on a machine's sheet for a month,
-        /// with last-done / next-due dates for the periodic ones. Half-yearly /
-        /// yearly points only when due by the month end (or never done).
+        /// with last-done / next-due dates for the periodic ones.
+        /// SQL 87: sheet type 'M' (PM Check Sheet) takes the daily, weekly and
+        /// monthly points; type 'P' (Half-Yearly / Yearly PM) takes the
+        /// half-yearly / yearly points, only when due by the month end (or
+        /// overdue, or never done).
         /// </summary>
-        public List<PMDuePoint> PointsDueFor(MntChecklist cl, int machineNo, int y, int m)
+        public List<PMDuePoint> PointsDueFor(MntChecklist cl, int machineNo, int y, int m, string sheetType = "M")
         {
             var start = MaintRules.MonthStart(y, m);
             var end = MaintRules.MonthEnd(y, m);
             var rows = new List<PMDuePoint>();
+            var periodic = sheetType == "P";
             foreach (var p in OrderedPoints(cl))
             {
                 var months = MaintRules.FreqMonths(p.Frequency);
+                if (periodic != (months >= 6)) continue;
                 DateTime? last = null, next = null;
                 if (months > 0)
                 {
@@ -479,6 +489,8 @@ namespace EMSAPI.Models
             {
                 MTransNo = sh.No,
                 SheetNo = sh.SheetNo,
+                SheetType = sh.SheetType,
+                SheetTypeLabel = SheetTypeLabel(sh.SheetType),
                 MachineNo = sh.MachineNo,
                 ChecklistNo = sh.ChecklistNo,
                 DocNo = sh.DocNo,
@@ -640,16 +652,17 @@ namespace EMSAPI.Models
             {
                 if (p > today) break;
                 var beforeGoLive = goLive == null || p < goLive;
-                var seen = new HashSet<int>();
+                var seen = new HashSet<(int, string)>();   // machine + sheet type (SQL 87)
                 foreach (var sh in Sheets)
                 {
                     if (sh.Year != p.Year || sh.Month != p.Month) continue;
                     if (f.MachineNo > 0 && sh.MachineNo != f.MachineNo) continue;
-                    seen.Add(sh.MachineNo);
+                    seen.Add((sh.MachineNo, sh.SheetType));
                     var d = DecorateSheet(sh, false);
                     rows.Add(new ComplianceRow
                     {
-                        MTransNo = d.MTransNo, SheetNo = d.SheetNo, MachineNo = d.MachineNo, MachineCode = d.MachineCode,
+                        MTransNo = d.MTransNo, SheetNo = d.SheetNo, SheetType = d.SheetType,
+                        MachineNo = d.MachineNo, MachineCode = d.MachineCode,
                         MachineName = d.MachineName, PeriodKey = d.PeriodKey, PeriodLabel = d.PeriodLabel,
                         ChecklistName = d.ChecklistName, DueCount = d.DueCount, DoneCount = d.DoneCount,
                         MissedCount = d.MissedCount, NotOkCount = d.NotOkCount, Compliance = d.Compliance,
@@ -658,17 +671,20 @@ namespace EMSAPI.Models
                 }
                 var monthEnd = MaintRules.MonthEnd(p.Year, p.Month);
                 foreach (var (mc, cl) in covered)
+                foreach (var type in new[] { "M", "P" })
                 {
-                    if (beforeGoLive || seen.Contains(mc.No) || (mc.CreatedOn != null && mc.CreatedOn > monthEnd)) continue;
+                    if (beforeGoLive || seen.Contains((mc.No, type)) || (mc.CreatedOn != null && mc.CreatedOn > monthEnd)) continue;
+                    var due = PointsDueFor(cl, mc.No, p.Year, p.Month, type);
+                    // A month with no half-yearly / yearly point due needs no such sheet.
+                    if (type == "P" && due.Count == 0) continue;
                     var idle = SundaysOf(p.Year, p.Month);
-                    var sum = Summarize(p.Year, p.Month,
-                        PointsDueFor(cl, mc.No, p.Year, p.Month).Select(x => (x.PointNo, x.Frequency)),
-                        idle, Array.Empty<MntEntry>());
+                    var sum = Summarize(p.Year, p.Month, due.Select(x => (x.PointNo, x.Frequency)), idle, Array.Empty<MntEntry>());
                     rows.Add(new ComplianceRow
                     {
-                        MTransNo = 0, SheetNo = "", MachineNo = mc.No, MachineCode = mc.Code, MachineName = mc.Name,
+                        MTransNo = 0, SheetNo = "", SheetType = type, MachineNo = mc.No, MachineCode = mc.Code, MachineName = mc.Name,
                         PeriodKey = MaintRules.PeriodKey(p.Year, p.Month), PeriodLabel = MaintRules.PeriodLabel(p.Year, p.Month),
-                        ChecklistName = cl.Name, DueCount = sum.DueCount, DoneCount = 0, MissedCount = sum.DueCount,
+                        ChecklistName = type == "P" ? cl.Name + " (Half-Yearly / Yearly)" : cl.Name,
+                        DueCount = sum.DueCount, DoneCount = 0, MissedCount = sum.DueCount,
                         NotOkCount = 0, Compliance = sum.Compliance, SheetStatus = "Not Started"
                     });
                 }
@@ -735,7 +751,7 @@ namespace EMSAPI.Models
                 rows.Add(new MaintenanceHistoryRow
                 {
                     EventDate = c.PeriodKey + "-01", MachineCode = c.MachineCode, MachineName = c.MachineName,
-                    EventType = "PM Check Sheet", RefNo = c.SheetNo,
+                    EventType = SheetTypeLabel(c.SheetType), RefNo = c.SheetNo,
                     Details = c.ChecklistName + " — " + c.DoneCount + " of " + c.DueCount + " checks done, " + c.NotOkCount + " not OK",
                     Value = c.Compliance == null ? "" : Num(c.Compliance.Value) + "%",
                     EventStatus = c.SheetStatus
@@ -836,7 +852,7 @@ namespace EMSAPI.Models
                     var signed = string.Join(" / ", new[] { d.DeptSupName, d.MntSupName }.Where(x => x != ""));
                     rows.Add(new HistoryCardEvent
                     {
-                        Kind = "sheet", EventDate = MaintRules.Ymd(start), EventType = "PM Check Sheet", RefNo = d.SheetNo,
+                        Kind = "sheet", EventDate = MaintRules.Ymd(start), EventType = d.SheetTypeLabel, RefNo = d.SheetNo,
                         Subject = d.PeriodLabel + " — " + d.ChecklistName,
                         Details = d.DoneCount + " of " + d.DueCount + " checks done, " + d.MissedCount + " missed, " + d.NotOkCount + " not OK",
                         DoneBy = signed != "" ? "Signed: " + signed : "",

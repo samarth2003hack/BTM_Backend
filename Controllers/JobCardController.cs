@@ -69,7 +69,7 @@ namespace EMSAPI.Controllers
                     mc.MachineCode                          AS machineCode,
                     mc.MachineName                          AS machineName,
                     ISNULL(j.DieNo, 0)                      AS dieNo,
-                    dp.PartCode                             AS dieCode,
+                    COALESCE(NULLIF(di.PartCode, ''), NULLIF(dm.DieCode, ''), dp.PartCode) AS dieCode,   -- SQL 84: the die item's code
                     dp.PartName                             AS dieName,
                     s.JobStatus                             AS status,
                     s.StepCount                             AS stepCount,
@@ -102,6 +102,7 @@ namespace EMSAPI.Controllers
               LEFT JOIN dbo.MachineMst mc       ON mc.MTransNo = j.MachineNo
               LEFT JOIN dbo.DieMst dm           ON dm.MTransNo = j.DieNo
               LEFT JOIN dbo.PartMaster dp       ON dp.MTransNo = dm.PartNo
+              LEFT JOIN dbo.PartMaster di       ON di.MTransNo = dm.DieItemNo
               OUTER APPLY (SELECT TOP (1) o.MTransNo FROM dbo.OtherMaster o
                             WHERE o.MasterType = 'Die Type' AND o.SubscID = j.SubscID
                               AND o.DeleteStatus = 'N' AND o.MasterName = r.DieType

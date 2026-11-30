@@ -140,7 +140,7 @@ namespace EMSAPI.Controllers
                 var dies = (await Query(@"
                     SELECT d.MTransNo, d.PartNo, d.GradeNo, LTRIM(RTRIM(ISNULL(d.DieType, ''))) AS DieType,
                            ISNULL(d.MaxQty, 0) AS MaxQty, ISNULL(d.OpeningQty, 0) AS OpeningQty,
-                           ISNULL(NULLIF(d.DieCode, ''), ISNULL(p.PartCode, CONCAT('Die ', d.MTransNo))) AS DieCode,
+                           COALESCE(NULLIF(di.PartCode, ''), NULLIF(d.DieCode, ''), p.PartCode, CONCAT('Die ', d.MTransNo)) AS DieCode,
                            ISNULL((SELECT SUM(e.Qty) FROM dbo.JobCardEntry e
                                     WHERE e.DieNo = d.MTransNo AND e.DeleteStatus = 'N' AND e.MTransNo <> @M
                                       AND e.StepSlNo = dbo.FN_JobCardForgeStep(e.MTransNo)), 0) AS OtherUse,
@@ -148,6 +148,7 @@ namespace EMSAPI.Controllers
                              WHERE g.PartNo = d.PartNo AND g.GradeNo = d.GradeNo AND g.DeleteStatus = 'N') AS Grade
                       FROM dbo.DieMst d
                       LEFT JOIN dbo.PartMaster p ON p.MTransNo = d.PartNo
+                      LEFT JOIN dbo.PartMaster di ON di.MTransNo = d.DieItemNo
                      WHERE d.SubscID = @S AND d.DeleteStatus = 'N'",
                     Int("@S", subscID), Int("@M", r.MTransNo))).ToDictionary(d => I(d, "MTransNo"));
 

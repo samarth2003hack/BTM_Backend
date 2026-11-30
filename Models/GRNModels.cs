@@ -160,6 +160,8 @@ namespace EMSAPI.Models
     public class GRNDtl
     {
         [Key] public int TransSlNo { get; set; }
+        /// <summary>SQL 85: copy of PartMaster.QCRequired when the line was saved; null = 'Y'.</summary>
+        public string? QCRequired { get; set; }
         public int DocNo { get; set; }
         public int VendorNo { get; set; }
         public DateTime DocDate { get; set; }

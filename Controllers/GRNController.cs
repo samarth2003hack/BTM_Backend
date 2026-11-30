@@ -276,6 +276,11 @@ namespace EMSAPI.Controllers
 
             try
             {
+                await using var tx = await db.Database.BeginTransactionAsync();
+                // SQL 85: unlocking a GRN passed without inspection takes it back first.
+                if (action == "Unlock")
+                    await db.CallGRNNoQcRevertSP(id, userNo, subscID);
+
                 var result = await db.CallGRNMstSP(new SP_GRNMst
                 {
                     MTransNo   = id,
@@ -285,7 +290,16 @@ namespace EMSAPI.Controllers
                     SystemIP   = ClientIp,
                     Status     = action
                 });
-                if (result.ID == 0) return ConflictResult(result.Message);
+                if (result.ID == 0) return await RollbackConflict(tx, result.Message);
+
+                // SQL 85: confirming accepts no-QC lines (and passes an all-no-QC GRN).
+                if (action == "Lock")
+                {
+                    var noQc = await db.CallGRNNoQcApplySP(id, userNo, subscID);
+                    if (noQc.ID == 0) return await RollbackConflict(tx, noQc.Message);
+                }
+
+                await tx.CommitAsync();
                 return OkResult(new { ID = result.ID }, result.Message);
             }
             catch (Exception ex) { return ErrorResult(ex); }
@@ -602,6 +616,11 @@ namespace EMSAPI.Controllers
             await using var tx = await db.Database.BeginTransactionAsync();
             try
             {
+                // SQL 85: a GRN passed without inspection ("QC not required") is
+                // taken back to not inspected so it can be edited like any other.
+                if (status == "Update")
+                    await db.CallGRNNoQcRevertSP(h.MTransNo, userNo, subscID);
+
                 var mst = await db.CallGRNMstSP(h);
                 if (mst.ID == 0) return await RollbackConflict(tx, mst.Message);
                 var id = mst.ID;
@@ -656,6 +675,11 @@ namespace EMSAPI.Controllers
                     });
                     if (lk.ID == 0) return await RollbackConflict(tx, lk.Message);
                 }
+
+                // SQL 85: accept the lines of parts that need no QC; a confirmed
+                // GRN of such parts only is inspected by itself.
+                var noQc = await db.CallGRNNoQcApplySP(id, userNo, subscID);
+                if (noQc.ID == 0) return await RollbackConflict(tx, noQc.Message);
 
                 await tx.CommitAsync();
 
@@ -720,8 +744,12 @@ namespace EMSAPI.Controllers
             try
             {
                 dto.SystemIP = ClientIp;
+                await using var tx = await db.Database.BeginTransactionAsync();
                 var result = await db.CallGRNDtlSP(dto);
-                if (result.ID == 0) return ConflictResult(result.Message);
+                if (result.ID == 0) return await RollbackConflict(tx, result.Message);
+                var noQc = await db.CallGRNNoQcApplySP(dto.MTransNo, dto.CreatedBy ?? 0, dto.SubscID ?? 0);   // SQL 85
+                if (noQc.ID == 0) return await RollbackConflict(tx, noQc.Message);
+                await tx.CommitAsync();
                 return OkResult(new { ID = result.ID }, result.Message);
             }
             catch (Exception ex) { return ErrorResult(ex); }

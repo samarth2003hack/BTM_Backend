@@ -99,6 +99,7 @@ namespace EMSAPI.Models
         public string? Remarks { get; set; }
         public string? LockStatus { get; set; }
         public string? DieCode { get; set; }         // SQL 77 — the die's own number; null on Update = keep
+        public int? DieItemNo { get; set; }          // SQL 84 — Part Master item (type DIE) that is the die; null on Update = keep
 
         public int? CreatedBy { get; set; }
         public DateTime? CreatedOn { get; set; }

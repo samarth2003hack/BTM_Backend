@@ -43,7 +43,8 @@ namespace EMSAPI.Models
         public decimal MaxQty { get; set; }
         public decimal OpeningQty { get; set; }
         public string? DieStatus { get; set; }       // Ready / In Repair / Scrapped (SQL 58); null = keep
-        public string? DieCode { get; set; }         // SQL 77 — the die's own number (e.g. D-114-A)
+        public string? DieCode { get; set; }         // SQL 77 — legacy typed code (used only without a die item)
+        public int? DieItemNo { get; set; }          // SQL 84 — the die: a Part Master item of Part Type DIE
         public string? Remarks { get; set; }
         public string? LockStatus { get; set; }
         public int CreatedBy { get; set; }

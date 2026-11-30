@@ -147,7 +147,8 @@ namespace EMSAPI.Controllers
                   FROM (SELECT d.PartNo, LTRIM(RTRIM(ISNULL(d.Grade, ''))) AS Grade,
                                ISNULL(d.AccQty, 0) + ISNULL(d.AODQty, 0) AS Q, ISNULL(d.Rate, 0) AS Rate
                           FROM dbo.GRNDtl d
-                          JOIN dbo.GRNMst m ON m.MTransNo = d.MTransNo AND m.DeleteStatus = 'N' AND m.LockStatus = 'Y' AND m.GRNType IN ('Q', 'C')
+                          JOIN dbo.GRNMst m ON m.MTransNo = d.MTransNo AND m.DeleteStatus = 'N' AND m.LockStatus = 'Y'
+                                           AND (m.GRNType IN ('Q', 'C') OR d.QCRequired = 'N')   -- SQL 85
                          WHERE d.SubscID = @SubscID AND d.DeleteStatus = 'N' AND ISNULL(d.Rate, 0) > 0
                         UNION ALL
                         SELECT d.PartNo, LTRIM(RTRIM(d.Grade)), d.Qty, d.Rate
@@ -216,12 +217,13 @@ namespace EMSAPI.Controllers
             // ── dies ─────────────────────────────────────────────────────
             var dies = await t.Time("dies", () => Rows(con, @"
                 SELECT d.MTransNo AS id,
-                       ISNULL(NULLIF(d.DieCode, ''), ISNULL(NULLIF(p.PartCode, ''), 'Die ' + CAST(d.MTransNo AS varchar(10)))) AS dieNo,
+                       COALESCE(NULLIF(di.PartCode, ''), NULLIF(d.DieCode, ''), NULLIF(p.PartCode, ''), 'Die ' + CAST(d.MTransNo AS varchar(10))) AS dieNo,
                        ISNULL(p.PartCode, '') AS partCode, ISNULL(p.PartName, '') AS partName,
                        ISNULL(d.DieStatus, 'Ready') AS status, ISNULL(d.MaxQty, 0) AS maxQty,
                        ISNULL(d.OpeningQty, 0) + ISNULL(u.q, 0) AS processed
                   FROM dbo.DieMst d
                   LEFT JOIN dbo.PartMaster p ON p.MTransNo = d.PartNo
+                  LEFT JOIN dbo.PartMaster di ON di.MTransNo = d.DieItemNo
                   OUTER APPLY (SELECT SUM(e.Qty) AS q FROM dbo.JobCardEntry e WHERE e.DieNo = d.MTransNo AND e.DeleteStatus = 'N'
                                   AND e.StepSlNo = dbo.FN_JobCardForgeStep(e.MTransNo)) u
                  WHERE d.SubscID = @SubscID AND ISNULL(d.DeleteStatus, 'N') = 'N'", S()));

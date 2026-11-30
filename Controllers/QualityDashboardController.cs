@@ -133,6 +133,7 @@ namespace EMSAPI.Controllers
                        SUM(ISNULL(d.RejQty, 0)) AS rejectedQty, SUM(ISNULL(d.RewQty, 0)) AS reworkQty, SUM(ISNULL(d.AODQty, 0)) AS aodQty
                   FROM dbo.GRNMst m
                   JOIN dbo.GRNDtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                                   AND ISNULL(d.QCRequired, 'Y') <> 'N'   -- SQL 85: not inspected
                  WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.GRNType IN ('Q', 'C')
                    AND CAST(ISNULL(m.QCDate, m.DocDate) AS date) BETWEEN @From AND @To
                  GROUP BY ISNULL(NULLIF(m.VendorName, ''), 'Supplier ' + CAST(m.VendorNo AS varchar(12)))", P()));

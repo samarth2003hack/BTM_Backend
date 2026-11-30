@@ -82,13 +82,14 @@ namespace EMSAPI.Models
                 MntStr("@DeleteReason", dto.DeleteReason, 250),
                 MntInt("@SubscID", dto.SubscID),
                 MntStr("@Status", dto.Status, 20),
-                msg
+                msg,
+                MntStr("@SheetType", dto.SheetType == "P" ? "P" : "M", 1),   // SQL 87
             };
             await Database.ExecuteSqlRawAsync("""
                 EXEC dbo.SP_PMSheet
                     @ID OUTPUT, @MTransNo, @MachineNo, @Year, @Month, @Remarks, @PointsJson, @EntriesJson,
                     @DaysJson, @RemarksJson, @SystemIP, @UserNo, @DeleteReason, @SubscID, @Status,
-                    @Message OUTPUT
+                    @Message OUTPUT, @SheetType = @SheetType
                 """, p);
             return MntResult(id, msg);
         }

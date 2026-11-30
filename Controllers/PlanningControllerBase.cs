@@ -207,13 +207,14 @@ namespace EMSAPI.Controllers
 
             foreach (var r in await Query(@"
                 SELECT dm.MTransNo AS dieNo,
-                       CONCAT(ISNULL(NULLIF(dm.DieCode, ''), ISNULL(p.PartCode, '')), CASE WHEN mg.Grade IS NULL THEN '' ELSE ' · ' + mg.Grade END) AS name,
+                       CONCAT(COALESCE(NULLIF(di.PartCode, ''), NULLIF(dm.DieCode, ''), p.PartCode, ''), CASE WHEN mg.Grade IS NULL THEN '' ELSE ' · ' + mg.Grade END) AS name,
                        ISNULL(dm.DieStatus, 'Ready') AS status,
                        CASE WHEN ISNULL(dm.MaxQty, 0) - ISNULL(dm.OpeningQty, 0) - ISNULL(dm.UsedQty, 0) < 0 THEN 0
                             ELSE ISNULL(dm.MaxQty, 0) - ISNULL(dm.OpeningQty, 0) - ISNULL(dm.UsedQty, 0) END AS remaining,
                        LTRIM(RTRIM(ISNULL(dm.DieType, ''))) AS dieType
                   FROM dbo.DieMst dm
                   LEFT JOIN dbo.PartMaster p ON p.MTransNo = dm.PartNo
+                  LEFT JOIN dbo.PartMaster di ON di.MTransNo = dm.DieItemNo
                   OUTER APPLY (SELECT TOP (1) g.Grade FROM dbo.MaterialGrade g
                                 WHERE g.PartNo = dm.PartNo AND g.GradeNo = dm.GradeNo AND g.SubscID = dm.SubscID AND g.DeleteStatus = 'N') mg
                  WHERE dm.SubscID = @SubscID AND ISNULL(dm.DeleteStatus, 'N') = 'N'", s))

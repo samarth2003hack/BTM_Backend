@@ -162,6 +162,7 @@ INSERT INTO @Map VALUES
     ('Modules/Quality/JobCardInspection.html',                  'Quality',  30, NULL),
     -- Maintenance
     ('Modules/Maintenance/PMCheckSheet.html',                   'Maintenance', 10, NULL),
+    ('Modules/Maintenance/PMPeriodicSheet.html',                'Maintenance', 15, NULL),   -- SQL 87
     ('Modules/Maintenance/BreakdownMaintenance.html',           'Maintenance', 20, NULL),
     ('Modules/MaintenanceReports/MachineMaintenanceReport.html','Maintenance', 30, NULL),
     ('Modules/MaintenanceReports/MachineHistoryCard.html',      'Maintenance', 40, NULL),

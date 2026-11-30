@@ -40,6 +40,11 @@ namespace EMSAPI.Controllers
             if (dto.ExcessPct is < 0 or > 100)
                 return BadRequestResult("Extra allowed % must be between 0 and 100.");
 
+            // SQL 85: Quality Inspection Required (Y / N); absent keeps the stored value.
+            var qc = string.IsNullOrWhiteSpace(dto.QCRequired) ? null : dto.QCRequired.Trim().ToUpperInvariant();
+            if (qc != null && qc != "Y" && qc != "N")
+                return BadRequestResult("Quality Inspection Required must be Yes or No.");
+
             try
             {
                 dto.SystemIP = ClientIp;
@@ -57,6 +62,10 @@ namespace EMSAPI.Controllers
                     var excess = await db.CallPartMasterExcessSP(result.ID, dto.ExcessPct, dto.CreatedBy, dto.SubscID);
                     if (excess.ID == 0)
                         return ConflictResult(excess.Message);
+
+                    var qcSave = await db.CallPartMasterQCSP(result.ID, qc, dto.CreatedBy, dto.SubscID);
+                    if (qcSave.ID == 0)
+                        return ConflictResult(qcSave.Message);
                 }
 
                 await tx.CommitAsync();
@@ -123,6 +132,7 @@ namespace EMSAPI.Controllers
                         x.PrimaryUnit,
                         x.SPart,
                         x.PPart,
+                        x.QCRequired,
                         x.MPart,
                         x.MinStock,
                         x.MaxStock,

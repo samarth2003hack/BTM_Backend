@@ -95,6 +95,7 @@ namespace EMSAPI.Controllers
                     Remarks    = (dto.Remarks ?? "").Trim(),
                     LockStatus = dto.LockStatus == "N" ? "N" : "Y",
                     DieCode    = (dto.DieCode ?? "").Trim(),
+                    DieItemNo  = dto.DieItemNo,       // SQL 84 — the die, from Part Master
                     CreatedBy  = userNo,
                     CreatedOn  = now,
                     ModifiedBy = userNo,
@@ -212,9 +213,13 @@ namespace EMSAPI.Controllers
                        d.PartNo                            AS partNo,
                        ISNULL(p.PartCode, '')              AS partCode,
                        ISNULL(p.PartName, '')              AS partName,
-                       -- The die's own code (SQL 77); a die without one shows its part code.
-                       ISNULL(NULLIF(d.DieCode, ''), ISNULL(p.PartCode, '')) AS dieCode,
-                       ISNULL(d.DieCode, '')               AS ownDieCode,
+                       -- SQL 84: the die is a Part Master item (Part Type DIE); its code is the die code.
+                       COALESCE(NULLIF(di.PartCode, ''), NULLIF(d.DieCode, ''), p.PartCode, '') AS dieCode,
+                       COALESCE(NULLIF(di.PartCode, ''), NULLIF(d.DieCode, ''), '') AS ownDieCode,
+                       ISNULL(d.DieItemNo, 0)              AS dieItemNo,
+                       ISNULL(di.PartCode, '')             AS dieItemCode,
+                       ISNULL(di.PartName, '')             AS dieItemName,
+                       UPPER(LTRIM(RTRIM(ISNULL(p.PartType, '')))) AS partType,
                        ISNULL(p.PartName, '')              AS dieName,
                        ISNULL(g.Grade, '')                 AS grade,
                        d.GradeNo                           AS gradeNo,
@@ -234,6 +239,7 @@ namespace EMSAPI.Controllers
                        CONVERT(char(10), d.CreatedOn, 23)  AS createdOn
                   FROM dbo.DieMst d
                   LEFT JOIN dbo.PartMaster p ON p.MTransNo = d.PartNo
+                  LEFT JOIN dbo.PartMaster di ON di.MTransNo = d.DieItemNo
                   OUTER APPLY (SELECT TOP (1) mg.Grade FROM dbo.MaterialGrade mg
                                 WHERE mg.PartNo = d.PartNo AND mg.GradeNo = d.GradeNo AND mg.SubscID = d.SubscID
                                 ORDER BY CASE WHEN mg.DeleteStatus = 'N' THEN 0 ELSE 1 END, mg.MTransNo DESC) g
