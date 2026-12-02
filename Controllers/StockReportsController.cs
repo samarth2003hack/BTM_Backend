@@ -71,7 +71,7 @@ namespace EMSAPI.Controllers
                             switch (m.Type)
                             {
                                 case "GRN": case "PRODUCTION": receipt += m.In; break;
-                                case "RETURN": ret += m.In; break;
+                                case "RETURN": case "SRETURN": ret += m.In; break;   // SQL 88: sales return to stock
                                 case "SALES": dispatch += m.Out; break;
                                 default: issue += m.Out; receipt += m.In; break;   // ISSUE, and anything new
                             }
@@ -115,6 +115,8 @@ namespace EMSAPI.Controllers
                             LTRIM(RTRIM(ISNULL(s.Grade, ''))) AS grade,
                             ISNULL(s.InQty, 0) AS inQty, ISNULL(s.OutQty, 0) AS outQty,
                             CASE WHEN s.TxnType = 'PRODUCTION' THEN CONCAT('INSP ', s.DocYear, '/', s.DocNo)
+                                 WHEN s.TxnType = 'REWORK' THEN CONCAT('RWK-', s.DocYear, '-', RIGHT('0000' + CONVERT(varchar(10), s.DocNo), 4))
+                                 WHEN s.TxnType = 'SRETURN' THEN CONCAT('SR ', RTRIM(ISNULL(s.DocSeries, '')), '/', s.DocNo)
                                  ELSE CONCAT(s.TxnType, ' ', RTRIM(ISNULL(s.DocSeries, '')), '/', s.DocNo) END AS docNo,
                             ISNULL(r.ref, '') AS reference, ISNULL(h.heat, '') AS heatNo,
                             ISNULL(p.PartCode, '') AS partCode, ISNULL(p.PartName, '') AS partName, ISNULL(p.PrimaryUnit, '') AS unit
@@ -136,6 +138,10 @@ namespace EMSAPI.Controllers
                                 WHEN 'PRODUCTION' THEN (SELECT TOP (1) CONCAT('Inspection OK — ', j.JobCardNo)
                                                        FROM dbo.JobCardInspection i JOIN dbo.JobCardMst j ON j.MTransNo = i.JobCardTransNo
                                                       WHERE i.MTransNo = s.RefTransNo)
+                                WHEN 'SRETURN' THEN (SELECT TOP (1) CONCAT('Returned by ', v.VendorName)
+                                                       FROM dbo.SalesReturnMst v WHERE v.MTransNo = s.RefTransNo)
+                                WHEN 'REWORK'  THEN (SELECT TOP (1) CONCAT('Rework OK — ', w.Process)
+                                                       FROM dbo.SalesReturnRework w WHERE w.MTransNo = s.RefTransNo)
                                 END AS ref) r
                      OUTER  APPLY (SELECT CASE s.TxnType
                                 WHEN 'ISSUE'   THEN (SELECT TOP (1) d.HeatNo FROM dbo.StoreIssueDtl d WHERE d.TransSlNo = s.RefTransSlNo)
@@ -149,7 +155,8 @@ namespace EMSAPI.Controllers
                      WHERE  s.SubscID = @SubscID AND s.PartNo = @PartNo AND s.DocDate <= @To
                        AND  (@Grade = '' OR LTRIM(RTRIM(ISNULL(s.Grade, ''))) = @Grade)
                      ORDER  BY s.DocDate,
-                            CASE s.TxnType WHEN 'OPENING' THEN 0 WHEN 'GRN' THEN 1 WHEN 'PRODUCTION' THEN 1 WHEN 'RETURN' THEN 1 ELSE 2 END,
+                            CASE s.TxnType WHEN 'OPENING' THEN 0 WHEN 'GRN' THEN 1 WHEN 'PRODUCTION' THEN 1 WHEN 'RETURN' THEN 1
+                                           WHEN 'SRETURN' THEN 1 WHEN 'REWORK' THEN 1 ELSE 2 END,
                             s.RefTransNo, s.RefTransSlNo",
                     Int("@SubscID", SubscID), Int("@PartNo", PartNo), Str("@To", to, 10), Str("@Grade", (Grade ?? "").Trim(), 50));
 
@@ -160,7 +167,8 @@ namespace EMSAPI.Controllers
                 var labels = new Dictionary<string, string>
                 {
                     ["OPENING"] = "Opening Stock", ["GRN"] = "GRN", ["PRODUCTION"] = "Production",
-                    ["ISSUE"] = "Issue", ["RETURN"] = "Return", ["SALES"] = "Dispatch"
+                    ["ISSUE"] = "Issue", ["RETURN"] = "Return", ["SALES"] = "Dispatch",
+                    ["SRETURN"] = "Sales Return", ["REWORK"] = "Rework OK"   // SQL 88
                 };
 
                 var output = new List<object>();

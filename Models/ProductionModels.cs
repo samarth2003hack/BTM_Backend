@@ -223,6 +223,7 @@ namespace EMSAPI.Models
         public int MachineNo { get; set; }
         public decimal TimeMin { get; set; }   // minutes per batch
         public decimal? SetupMin { get; set; } // die-setup minutes (SQL 58)
+        public string? QCRequired { get; set; } // SQL 89: 'Y' = QA inspects after this operation (the last is always 'Y')
     }
 
     public class RoutingChartSaveDtlRequest

@@ -103,6 +103,8 @@ namespace EMSAPI.Controllers
             public int OAYear, OANo, OAID, TransSlNo, PartNo; public string DocSeries = "", Label = "", OADate = "", Customer = "",
                 PoNo = "", PoDate = "", DeliveryDate = "", CommittedDate = "", Priority = "Normal", Grade = "";
             public bool CustomerMaterial; public double Qty, Rate, Dispatched;
+            /// <summary>SQL 88: returned pieces lost for good (scrap + failed rework) — to forge again.</summary>
+            public double Lost;
             public string PlanDate => string.IsNullOrEmpty(CommittedDate) ? DeliveryDate : CommittedDate;
             public string Key => OAYear + "/" + OANo + "/" + OAID;
         }
@@ -258,7 +260,13 @@ namespace EMSAPI.Controllers
                       JOIN dbo.OADtl d2  ON d2.TransSlNo = s.LinkNo
                       JOIN dbo.OAMst m2  ON m2.MTransNo = d2.MTransNo
                      WHERE s.DeleteStatus = 'N' AND h.SubscID = @SubscID
-                     GROUP BY m2.DocSeries, m2.DocYear, m2.DocNo, CAST(d2.SlNo AS INT))
+                     GROUP BY m2.DocSeries, m2.DocYear, m2.DocNo, CAST(d2.SlNo AS INT)),
+                -- SQL 88: what the customer sent back reopens the line; scrap + failed rework is lost.
+                returned AS (
+                    SELECT OADocSeries AS DocSeries, OADocYear AS DocYear, OADocNo AS DocNo, CAST(OASlNo AS INT) AS SlNo,
+                           SUM(ReturnQty) AS Qty, SUM(LostQty) AS Lost
+                      FROM dbo.VW_OAReturnedQty WHERE SubscID = @SubscID
+                     GROUP BY OADocSeries, OADocYear, OADocNo, CAST(OASlNo AS INT))
                 SELECT m.DocYear AS oaYear, m.DocNo AS oaNo, CAST(d.SlNo AS INT) AS oaId, d.TransSlNo AS transSlNo,
                        ISNULL(m.DocSeries, '') AS docSeries, CONVERT(char(10), m.DocDate, 23) AS oaDate,
                        ISNULL(m.VendorName, '') AS customer, ISNULL(m.RefNo, '') AS poNo, CONVERT(char(10), m.RefDate, 23) AS poDate,
@@ -267,10 +275,11 @@ namespace EMSAPI.Controllers
                        -- as the sales reports do; otherwise plan, forge-by and pending reports show it blank.
                        CONVERT(char(10), COALESCE(d.DeliveryDate, m.DueDate), 23) AS deliveryDate, CONVERT(char(10), d.CommittedDate, 23) AS committedDate,
                        ISNULL(d.Priority, 'Normal') AS priority, ISNULL(d.CustomerMaterial, 'N') AS customerMaterial,
-                       ISNULL(b.Qty, 0) AS dispatched
+                       ISNULL(b.Qty, 0) - ISNULL(rt.Qty, 0) AS dispatched, ISNULL(rt.Lost, 0) AS lost
                   FROM dbo.OAMst m
                   JOIN dbo.OADtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
                   LEFT JOIN billed b ON b.DocSeries = m.DocSeries AND b.DocYear = m.DocYear AND b.DocNo = m.DocNo AND b.SlNo = CAST(d.SlNo AS INT)
+                  LEFT JOIN returned rt ON rt.DocSeries = m.DocSeries AND rt.DocYear = m.DocYear AND rt.DocNo = m.DocNo AND rt.SlNo = CAST(d.SlNo AS INT)
                  WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N' AND ISNULL(m.LockStatus, '') <> 'R'", Int("@SubscID", subscID)))
             {
                 var o = new OALineRow
@@ -279,7 +288,7 @@ namespace EMSAPI.Controllers
                     DocSeries = S(r, "docSeries"), OADate = S(r, "oaDate"), Customer = S(r, "customer"), PoNo = S(r, "poNo"),
                     PoDate = S(r, "poDate"), PartNo = I(r, "partNo"), Grade = S(r, "grade"), Qty = Dbl(r, "qty"), Rate = Dbl(r, "rate"),
                     DeliveryDate = S(r, "deliveryDate"), CommittedDate = S(r, "committedDate"), Priority = S(r, "priority"),
-                    CustomerMaterial = S(r, "customerMaterial") == "Y", Dispatched = Dbl(r, "dispatched"),
+                    CustomerMaterial = S(r, "customerMaterial") == "Y", Dispatched = Math.Max(0, Dbl(r, "dispatched")), Lost = Dbl(r, "lost"),
                 };
                 o.Label = OALabel(o.OAYear, o.OANo);
                 d.OALines[o.Key] = o;
@@ -631,9 +640,10 @@ namespace EMSAPI.Controllers
         // ================================================================
 
         /// <summary>Good forged qty on all job cards of an OA line (all dates).</summary>
+        // SQL 88: returned pieces that were scrapped (or failed rework) no longer count as good.
         protected static double GoodForged(PlanningData data, OALineRow o) =>
-            data.JobCards.Where(j => j.OAYear == o.OAYear && j.OANo == o.OANo && j.OAID == o.OAID)
-                         .Sum(j => Math.Max(0, j.Forged - j.Rejected));
+            Math.Max(0, data.JobCards.Where(j => j.OAYear == o.OAYear && j.OANo == o.OANo && j.OAID == o.OAID)
+                         .Sum(j => Math.Max(0, j.Forged - j.Rejected)) - o.Lost);
 
         protected static double PendingOf(PlanningData data, OALineRow o) =>
             Math.Max(0, o.Qty - Math.Max(o.Dispatched, GoodForged(data, o)));

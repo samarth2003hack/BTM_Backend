@@ -693,7 +693,7 @@ namespace EMSAPI.Controllers
         {
             if (oaIds.Count == 0) return new Dictionary<int, decimal>();
 
-            return await (
+            var packed = await (
                 from d in db.PackingSlipDtl.AsNoTracking()
                 join m in db.PackingSlipMst.AsNoTracking() on d.MTransNo equals m.MTransNo
                 where oaIds.Contains(d.OAID)
@@ -704,6 +704,18 @@ namespace EMSAPI.Controllers
                 group d by d.OAID into g
                 select new { OAID = g.Key, Qty = g.Sum(x => x.Qty) })
                 .ToDictionaryAsync(x => x.OAID, x => x.Qty);
+
+            // SQL 88: what the customer sent back (split sales returns) can be packed again.
+            var returned = await db.PmQueryRowsAsync(
+                "SELECT OATransSlNo AS id, ReturnQty AS q FROM dbo.VW_OAReturnedQty WHERE SubscID = @SubscID",
+                new Microsoft.Data.SqlClient.SqlParameter("@SubscID", System.Data.SqlDbType.Int) { Value = subscID });
+            foreach (var r in returned)
+            {
+                var id = Convert.ToInt32(r["id"]);
+                if (!oaIds.Contains(id) || !packed.TryGetValue(id, out var p)) continue;
+                packed[id] = Math.Max(0m, p - Convert.ToDecimal(r["q"]));
+            }
+            return packed;
         }
 
         private static string PartLabel(string? code, string? description)

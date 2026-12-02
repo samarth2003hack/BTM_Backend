@@ -1,6 +1,8 @@
 using EMSAPI.Models;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using System.Data;
 
 namespace EMSAPI.Controllers
 {
@@ -10,6 +12,43 @@ namespace EMSAPI.Controllers
         private readonly EMSContext db;
 
         public SalesReturnController(EMSContext context) => db = context;
+
+        // ============================================================
+        // SQL 88 — what happens to the returned pieces
+        // ============================================================
+
+        /// <summary>
+        /// Why a line (or note) cannot be dropped: rework was already recorded on
+        /// it. lineId 0 = every line of the note. Null = it can go.
+        /// </summary>
+        private async Task<string?> ReworkBlocksDelete(int mTransNo, int lineId)
+        {
+            var rows = await db.PmQueryRowsAsync(@"
+                SELECT TOP (1) ISNULL(NULLIF(LTRIM(RTRIM(r.PartCode)), ''), 'a line') AS part, COUNT(*) OVER () AS n
+                  FROM dbo.SalesReturnRework w
+                  JOIN dbo.SalesReturnDtl r ON r.TransSlNo = w.ReturnDtlNo
+                 WHERE w.DeleteStatus = 'N' AND r.MTransNo = @M AND (@L = 0 OR r.TransSlNo = @L)",
+                new SqlParameter("@M", SqlDbType.Int) { Value = mTransNo },
+                new SqlParameter("@L", SqlDbType.Int) { Value = lineId });
+            if (rows.Count == 0) return null;
+            return $"Rework Done is already recorded for {rows[0]["part"]}. Delete those Rework Done entries first.";
+        }
+
+        /// <summary>
+        /// After a delete inside a transaction: the scrap kg it took away must not
+        /// be kg already sold on a Scrap Disposal. Null = all good.
+        /// </summary>
+        private async Task<string?> ScrapShortAfterChange(int subscID)
+        {
+            var rows = await db.PmQueryRowsAsync(@"
+                SELECT ISNULL(p.PartCode, '') AS part, s.Grade AS grade, s.BalanceKg AS kg
+                  FROM dbo.FN_ReturnScrapShort(@S) s
+                  LEFT JOIN dbo.PartMaster p ON p.MTransNo = s.PartNo",
+                new SqlParameter("@S", SqlDbType.Int) { Value = subscID });
+            if (rows.Count == 0) return null;
+            return $"The scrap of this return is already sold on a Scrap Disposal ({rows[0]["part"]} {rows[0]["grade"]}). "
+                 + "Change that Scrap Disposal first.";
+        }
 
         // ============================================================
         // MST — SALES RETURN HEADER
@@ -59,6 +98,10 @@ namespace EMSAPI.Controllers
 
             try
             {
+                var blocked = await ReworkBlocksDelete(id, 0);
+                if (blocked != null) return ConflictResult(blocked);
+
+                await using var tx = await db.Database.BeginTransactionAsync();
                 var result = await db.CallSalesReturnMstSP(new SP_SalesReturnMst
                 {
                     MTransNo = id,
@@ -68,7 +111,10 @@ namespace EMSAPI.Controllers
                     DeleteReason = string.IsNullOrWhiteSpace(reason) ? "No reason provided" : reason,
                     Status = "Delete"
                 });
-                if (result.ID == 0) return ConflictResult(result.Message);
+                if (result.ID == 0) { await tx.RollbackAsync(); return ConflictResult(result.Message); }
+                var short_ = await ScrapShortAfterChange(subscID);
+                if (short_ != null) { await tx.RollbackAsync(); return ConflictResult(short_); }
+                await tx.CommitAsync();
                 return OkResult(new { ID = result.ID }, result.Message);
             }
             catch (Exception ex) { return ErrorResult(ex); }
@@ -493,12 +539,23 @@ namespace EMSAPI.Controllers
                 return BadRequestResult("Invalid Subscription.");
             if (dto.CreatedBy == null || dto.CreatedBy <= 0)
                 return BadRequestResult("Invalid User.");
+            // SQL 88: every line says what happens to its pieces.
+            if (dto.StockQty == null && dto.ReworkQty == null && dto.ScrapQty == null)
+                return BadRequestResult($"{dto.PartCode}: split the Return Qty into Stock, Rework and Scrap.");
 
             try
             {
                 dto.SystemIP = ClientIp;
+                // The line and its split are saved together, or not at all.
+                await using var tx = await db.Database.BeginTransactionAsync();
                 var result = await db.CallSalesReturnDtlSP(dto);
-                if (result.ID == 0) return ConflictResult(result.Message);
+                if (result.ID == 0) { await tx.RollbackAsync(); return ConflictResult(result.Message); }
+
+                var split = await db.CallSalesReturnDtlSplitSP(result.ID, dto.StockQty, dto.ReworkQty, dto.ScrapQty,
+                    dto.ScrapKg, dto.ReworkReason, dto.ScrapReason, dto.ModifiedBy ?? dto.CreatedBy ?? 0, dto.SubscID ?? 0);
+                if (split.ID == 0) { await tx.RollbackAsync(); return ConflictResult(split.Message); }
+
+                await tx.CommitAsync();
                 return OkResult(new { ID = result.ID }, result.Message);
             }
             catch (Exception ex) { return ErrorResult(ex); }
@@ -517,6 +574,10 @@ namespace EMSAPI.Controllers
 
             try
             {
+                var blocked = await ReworkBlocksDelete(mTransNo, transSlNo);
+                if (blocked != null) return ConflictResult(blocked);
+
+                await using var tx = await db.Database.BeginTransactionAsync();
                 var result = await db.CallSalesReturnDtlSP(new SP_SalesReturnDtl
                 {
                     TransSlNo = transSlNo,
@@ -527,7 +588,10 @@ namespace EMSAPI.Controllers
                     DeleteReason = string.IsNullOrWhiteSpace(reason) ? "No reason provided" : reason,
                     Status = "Delete"
                 });
-                if (result.ID == 0) return ConflictResult(result.Message);
+                if (result.ID == 0) { await tx.RollbackAsync(); return ConflictResult(result.Message); }
+                var short_ = await ScrapShortAfterChange(subscID);
+                if (short_ != null) { await tx.RollbackAsync(); return ConflictResult(short_); }
+                await tx.CommitAsync();
                 return OkResult(new { ID = result.ID }, result.Message);
             }
             catch (Exception ex) { return ErrorResult(ex); }
@@ -545,6 +609,10 @@ namespace EMSAPI.Controllers
 
             try
             {
+                var blocked = await ReworkBlocksDelete(mTransNo, 0);
+                if (blocked != null) return ConflictResult(blocked);
+
+                await using var tx = await db.Database.BeginTransactionAsync();
                 var result = await db.CallSalesReturnDtlSP(new SP_SalesReturnDtl
                 {
                     MTransNo = mTransNo,
@@ -554,7 +622,10 @@ namespace EMSAPI.Controllers
                     DeleteReason = string.IsNullOrWhiteSpace(reason) ? "No reason provided" : reason,
                     Status = "DeleteAll"
                 });
-                if (result.ID == 0) return ConflictResult(result.Message);
+                if (result.ID == 0) { await tx.RollbackAsync(); return ConflictResult(result.Message); }
+                var short_ = await ScrapShortAfterChange(subscID);
+                if (short_ != null) { await tx.RollbackAsync(); return ConflictResult(short_); }
+                await tx.CommitAsync();
                 return OkResult(new { ID = result.ID }, result.Message);
             }
             catch (Exception ex) { return ErrorResult(ex); }
@@ -592,6 +663,12 @@ namespace EMSAPI.Controllers
                         x.GSTP,
                         x.TotalValue,
                         x.ItemRemarks,
+                        x.StockQty,
+                        x.ReworkQty,
+                        x.ScrapQty,
+                        x.ScrapKg,
+                        x.ReworkReason,
+                        x.ScrapReason,
                         x.CreatedBy,
                         x.CreatedOn,
                         x.ModifiedBy,
@@ -599,7 +676,28 @@ namespace EMSAPI.Controllers
                     })
                     .ToListAsync();
 
-                return OkResult(data, data.Count > 0 ? "Data found." : "No records found.");
+                // SQL 88: how much of each line's Rework is already done (OK + failed) —
+                // the page will not let Rework go below it.
+                var done = (await db.PmQueryRowsAsync(@"
+                    SELECT w.ReturnDtlNo AS id, SUM(w.OKQty + w.FailedQty) AS qty
+                      FROM dbo.SalesReturnRework w
+                      JOIN dbo.SalesReturnDtl r ON r.TransSlNo = w.ReturnDtlNo
+                     WHERE w.DeleteStatus = 'N' AND r.MTransNo = @M
+                     GROUP BY w.ReturnDtlNo",
+                    new SqlParameter("@M", SqlDbType.Int) { Value = mTransNo }))
+                    .ToDictionary(r => Convert.ToInt32(r["id"]), r => Convert.ToDecimal(r["qty"]));
+
+                var result = data.Select(x => new
+                {
+                    x.TransSlNo, x.SlNo, x.MTransNo, x.InvTransNo, x.LinkNo, x.PartNo, x.PartCode,
+                    x.Description, x.MocDescription, x.Qty, x.ReturnQty, x.Unit, x.Rate, x.GSTP,
+                    x.TotalValue, x.ItemRemarks, x.StockQty, x.ReworkQty, x.ScrapQty, x.ScrapKg,
+                    x.ReworkReason, x.ScrapReason,
+                    ReworkDoneQty = done.TryGetValue(x.TransSlNo, out var q) ? q : 0m,
+                    x.CreatedBy, x.CreatedOn, x.ModifiedBy, x.ModifiedOn
+                }).ToList();
+
+                return OkResult(result, result.Count > 0 ? "Data found." : "No records found.");
             }
             catch (Exception ex) { return ErrorResult(ex); }
         }

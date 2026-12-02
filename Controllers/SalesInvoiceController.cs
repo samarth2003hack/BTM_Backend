@@ -46,6 +46,23 @@ namespace EMSAPI.Controllers
                 ItemRemarks = s.ItemRemarks
             };
 
+        /// <summary>
+        /// SQL 88: quantity the customer sent back (split sales returns) per OA
+        /// line key — it reopens the line, so it is taken off what was billed.
+        /// </summary>
+        private async Task<Dictionary<string, decimal>> ReturnedAgainstOa(int subscID)
+        {
+            var rows = await db.PmQueryRowsAsync(@"
+                SELECT OADocSeries AS s, OADocYear AS y, OADocNo AS n, OASlNo AS sl, SUM(ReturnQty) AS q
+                  FROM dbo.VW_OAReturnedQty WHERE SubscID = @SubscID
+                 GROUP BY OADocSeries, OADocYear, OADocNo, OASlNo",
+                new Microsoft.Data.SqlClient.SqlParameter("@SubscID", System.Data.SqlDbType.Int) { Value = subscID });
+            return rows
+                .GroupBy(r => OaKey(r["s"]?.ToString(), r["y"] == null ? null : Convert.ToInt32(r["y"]),
+                                    r["n"] == null ? null : Convert.ToInt32(r["n"]), r["sl"] == null ? null : Convert.ToDecimal(r["sl"])))
+                .ToDictionary(g => g.Key, g => g.Sum(r => Convert.ToDecimal(r["q"])));
+        }
+
         private sealed class BilledRow
         {
             public int TransSlNo { get; set; }
@@ -97,6 +114,9 @@ namespace EMSAPI.Controllers
                 var billed = (await BilledAgainstOa(subscID).ToListAsync())
                     .GroupBy(b => OaKey(b.OADocSeries, b.OADocYear, b.OADocNo, b.OASlNo))
                     .ToDictionary(g => g.Key, g => g.Sum(b => b.Qty));
+                // SQL 88: returned goods reopen the order line.
+                foreach (var r in await ReturnedAgainstOa(subscID))
+                    billed[r.Key] = (billed.TryGetValue(r.Key, out var b) ? b : 0m) - r.Value;
 
                 var data = headers
                     .Select(h =>
@@ -189,12 +209,14 @@ namespace EMSAPI.Controllers
                 var billed = await BilledAgainstOa(subscID)
                     .Where(b => b.OADocSeries == series && b.OADocYear == oa.DocYear && b.OADocNo == oa.DocNo)
                     .ToListAsync();
+                var returned = await ReturnedAgainstOa(subscID);   // SQL 88
 
                 var data = lines.Select(l =>
                 {
-                    var others = billed
+                    returned.TryGetValue(OaKey(series, oa.DocYear, oa.DocNo, l.SlNo), out var back);
+                    var others = Math.Max(0m, billed
                         .Where(b => b.OASlNo == l.SlNo && b.MTransNo != mTransNo)
-                        .Sum(b => b.Qty);
+                        .Sum(b => b.Qty) - back);
                     var own = mTransNo > 0
                         ? billed.FirstOrDefault(b => b.MTransNo == mTransNo && b.LinkNo == l.TransSlNo)
                           ?? billed.FirstOrDefault(b => b.MTransNo == mTransNo && b.OASlNo == l.SlNo)

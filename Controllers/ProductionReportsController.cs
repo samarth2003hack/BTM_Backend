@@ -152,10 +152,15 @@ namespace EMSAPI.Controllers
                     CAST(CASE WHEN i.InspectedQty > 0 THEN i.OKQty * 100.0 / i.InspectedQty ELSE 0 END
                          AS numeric(9, 2))                    AS okPct,
                     ISNULL(i.Remarks, '')                     AS remarks,
+                    -- SQL 89: the QA operation (blank for an old job card's single inspection)
+                    CASE WHEN i.StepSlNo IS NULL THEN '' ELSE CONCAT(i.StepSlNo, ' - ', LTRIM(RTRIM(ISNULL(op.MasterName, '')))) END AS stage,
+                    ISNULL(i.ScrapKg, 0)                      AS scrapKg,
                     i.InspDate AS sortDate, i.DocYear AS sortYear, i.DocNo AS sortNo
                 FROM dbo.JobCardInspection i
                 JOIN dbo.JobCardMst j ON j.MTransNo = i.JobCardTransNo AND j.DeleteStatus = 'N'
                 LEFT JOIN dbo.PartMaster p ON p.MTransNo = j.PartNo
+                LEFT JOIN dbo.RoutingChartDtl rd ON rd.MTransNo = j.RouteNo AND rd.SlNo = i.StepSlNo AND rd.DeleteStatus = 'N'
+                LEFT JOIN dbo.OtherMaster op ON op.MTransNo = rd.Operation
                 WHERE i.SubscID = @SubscID AND i.DeleteStatus = 'N'
                   AND i.InspDate BETWEEN @FromDate AND @ToDate
                   AND (@PartNo = 0 OR j.PartNo = @PartNo)

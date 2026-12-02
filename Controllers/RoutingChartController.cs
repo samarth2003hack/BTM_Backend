@@ -142,6 +142,11 @@ namespace EMSAPI.Controllers
                 var plan = await db.CallRoutingChartPlanFieldsSP(req.MTransNo, null, setupJson, req.UserNo, subscID);
                 if (plan.ID == 0) return ConflictResult(plan.Message);
 
+                // QA after which operations (SQL 89); the last one always.
+                var qcJson = JsonSerializer.Serialize((req.Steps ?? new()).Select(s => new { qcRequired = s.QCRequired == "Y" ? "Y" : "N" }));
+                var qc = await db.CallRouteQCFieldsSP('R', req.MTransNo, qcJson, req.UserNo, subscID);
+                if (qc.ID == 0) return ConflictResult(qc.Message);
+
                 await tx.CommitAsync();
                 return OkResult($"OK^{result.ID}", result.Message);
             }
@@ -254,7 +259,8 @@ namespace EMSAPI.Controllers
                            ISNULL(m.MachineCode, '')      AS machineCode,
                            ISNULL(m.MachineName, '')      AS machineName,
                            ISNULL(d.TimeMin, 0)           AS timeMin,
-                           ISNULL(d.SetupMin, 0)          AS setupMin
+                           ISNULL(d.SetupMin, 0)          AS setupMin,
+                           ISNULL(d.QCRequired, 'N')      AS qcRequired
                       FROM dbo.RoutingChartDtl d
                       LEFT JOIN dbo.OtherMaster om ON om.MTransNo = d.Operation
                       LEFT JOIN dbo.MachineMst  m  ON m.MTransNo  = d.MachineNo
@@ -303,6 +309,7 @@ namespace EMSAPI.Controllers
                        s.stepCount                         AS stepCount,
                        s.totalTimeMin                      AS totalTimeMin,
                        ISNULL(sq.sequence, '')             AS sequence,
+                       ISNULL(qa.qaSteps, '')              AS qaSteps,      -- SQL 89: operations QA inspects after
                        {jobCards}                          AS jobCardCount,
                        h.LockStatus                        AS lockStatus,
                        CONVERT(char(10), h.CreatedOn, 23)  AS createdOn
@@ -330,6 +337,14 @@ namespace EMSAPI.Controllers
                                  FROM dbo.RoutingChartDtl rd
                                  LEFT JOIN dbo.OtherMaster om ON om.MTransNo = rd.Operation
                                 WHERE rd.MTransNo = h.MTransNo AND rd.DeleteStatus = 'N') sq
+                  OUTER APPLY (SELECT STRING_AGG(CONVERT(nvarchar(220), CONCAT(rd.SlNo, ' ', ISNULL(om.MasterName, ''))), N', ')
+                                      WITHIN GROUP (ORDER BY rd.SlNo, rd.TransSlNo) AS qaSteps
+                                 FROM dbo.RoutingChartDtl rd
+                                 LEFT JOIN dbo.OtherMaster om ON om.MTransNo = rd.Operation
+                                WHERE rd.MTransNo = h.MTransNo AND rd.DeleteStatus = 'N'
+                                  AND (rd.QCRequired = 'Y'
+                                       OR rd.SlNo = (SELECT MAX(x.SlNo) FROM dbo.RoutingChartDtl x
+                                                      WHERE x.MTransNo = h.MTransNo AND x.DeleteStatus = 'N'))) qa
                  WHERE h.SubscID = @SubscID AND h.DeleteStatus = 'N'
                    AND (@Id = 0 OR h.MTransNo = @Id)
                    AND (@PartNo = 0 OR h.PartNo = @PartNo)

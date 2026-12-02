@@ -33,6 +33,12 @@ namespace EMSAPI.Controllers
     ///     second die of the product, e.g. on another hammer, may run in
     ///     parallel; when either job card has no die the same-product rule holds);
     ///   - an entry's rejected qty is between 0 and its processed qty.
+    /// SQL 89 — stage-wise job cards (QCMode 'S', every job card made after SQL 89):
+    ///   - after an operation with QA, the next operation can take only what QA
+    ///     passed OK there (Job Card Inspection), not what was processed;
+    ///   - an operation with QA keeps at least the pieces QA already inspected;
+    ///   - the operator no longer enters rejects (QA does), so rejected qty is 0.
+    ///   Old job cards (QCMode 'L') keep every rule above unchanged.
     /// Validation and write run in one transaction with the job card row locked.
     /// </summary>
     [Route("api/[controller]")]
@@ -90,6 +96,7 @@ namespace EMSAPI.Controllers
                 var jc = await QueryOne(@"
                     SELECT j.MTransNo, j.JobCardNo, j.PartNo, j.GradeNo, j.Grade, j.Qty, j.SubscID,
                            ISNULL(j.DieNo, 0) AS DieNo,
+                           CASE WHEN j.QCMode = 'S' THEN 'S' ELSE 'L' END AS QCMode,
                            p.PartCode,
                            (SELECT COUNT(*) FROM dbo.JobCardEntry e
                              WHERE e.MTransNo = j.MTransNo AND e.DeleteStatus = 'N') AS EntryCount
@@ -107,6 +114,7 @@ namespace EMSAPI.Controllers
                 var subscID = I(jc, "SubscID");
                 var jobNo = S(jc, "JobCardNo");
                 var jobQty = D(jc, "Qty");
+                var stageQC = S(jc, "QCMode") == "S";   // SQL 89
 
                 // ── One job card per die in progress at a time ────────────
                 // Same product AND (either card has no die OR the same die).
@@ -129,7 +137,7 @@ namespace EMSAPI.Controllers
 
                 // ── Reference data ────────────────────────────────────────
                 var steps = await Query(@"
-                    SELECT v.SlNo, v.OperationNo, v.OperationName, v.IsInspection
+                    SELECT v.SlNo, v.OperationNo, v.OperationName, v.IsInspection, v.OKQty, v.InspectedQty
                       FROM dbo.VW_JobCardStep v WHERE v.JobCardTransNo = @M ORDER BY v.SlNo",
                     Int("@M", r.MTransNo));
                 var machines = (await Query(@"
@@ -193,6 +201,7 @@ namespace EMSAPI.Controllers
                     if (b <= a) return ConflictResult($"{label}: End Time must be after Start Time.");
                     if (e.SettingMin < 0 || e.IdleMin < 0) return ConflictResult($"{label}: setting and idle time cannot be negative.");
                     if (e.Qty <= 0) return ConflictResult($"{label}: Process Quantity must be greater than zero.");
+                    if (stageQC) e.RejectedQty = 0;   // SQL 89: QA records rejects, not the operator
                     if (e.RejectedQty < 0 || e.RejectedQty > e.Qty)
                         return ConflictResult($"{label}: Rejected Qty must be between 0 and the Process Quantity ({Q(e.Qty)}).");
 
@@ -218,17 +227,27 @@ namespace EMSAPI.Controllers
                 }
 
                 // ── Partial flow: each step capped by the one before ──────
+                // Stage-wise (SQL 89): after an operation with QA, only what QA
+                // passed OK there moves on.
                 var cum = entries.GroupBy(e => e.StepSlNo).ToDictionary(g => g.Key, g => g.Sum(e => e.Qty));
                 var prev = jobQty;
                 for (var k = 0; k < steps.Count; k++)
                 {
                     var slNo = I(steps[k], "SlNo");
                     var done = cum.TryGetValue(slNo, out var q) ? q : 0m;
+                    var prevIsQC = stageQC && k > 0 && I(steps[k - 1], "IsInspection") == 1;
                     if (done > prev)
                         return ConflictResult(
                             $"Step {slNo} – {S(steps[k], "OperationName")}: {Q(done)} processed, but only {Q(prev)} " +
-                            (k == 0 ? "on the job card." : $"came out of step {I(steps[k - 1], "SlNo")}."));
-                    prev = done;
+                            (k == 0 ? "on the job card." :
+                             prevIsQC ? $"passed QA at step {I(steps[k - 1], "SlNo")}. Get the rest inspected first." :
+                             $"came out of step {I(steps[k - 1], "SlNo")}."));
+                    var isQC = stageQC && I(steps[k], "IsInspection") == 1;
+                    if (isQC && done < D(steps[k], "InspectedQty"))
+                        return ConflictResult(
+                            $"Step {slNo} – {S(steps[k], "OperationName")}: QA has already inspected {Q(D(steps[k], "InspectedQty"))} pieces, " +
+                            $"so it cannot go below that. Correct the inspection first.");
+                    prev = isQC ? D(steps[k], "OKQty") : done;
                 }
 
                 // ── Die capacity (lifetime, in pieces) ────────────────────
@@ -241,10 +260,10 @@ namespace EMSAPI.Controllers
                             $"{S(die, "DieCode")} would reach {Q(total)} pieces, above its capacity of {Q(D(die, "MaxQty"))}.");
                 }
 
-                // ── Inspection already recorded stays covered ─────────────
-                var insp = steps.FirstOrDefault(s => I(s, "IsInspection") == 1);
+                // ── Inspection already recorded stays covered (old job cards) ──
+                var insp = stageQC ? null : steps.FirstOrDefault(s => I(s, "IsInspection") == 1);
                 var eligible = insp != null && cum.TryGetValue(I(insp, "SlNo"), out var iq) ? iq : 0m;
-                var inspected = D(await QueryOne(@"
+                var inspected = stageQC ? 0m : D(await QueryOne(@"
                     SELECT ISNULL(SUM(InspectedQty), 0) AS Q FROM dbo.JobCardInspection
                      WHERE JobCardTransNo = @M AND DeleteStatus = 'N'", Int("@M", r.MTransNo)), "Q");
                 if (inspected > eligible)

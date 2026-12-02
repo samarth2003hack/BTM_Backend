@@ -25,6 +25,16 @@ namespace EMSAPI.Controllers
     /// waiting (rework marked − already re-inspected); its OK goes to FG stock. Rejected pieces carry a reason from
     /// Other Master 'Rejection Reason' (SQL 58) — required whenever that list
     /// has rows for the subscription.
+    ///
+    /// SQL 89 — stage-wise job cards (QCMode 'S'): an inspection belongs to one
+    /// QA operation of the route (StepSlNo: a ticked operation, or the last).
+    /// The pieces inspected there never exceed what that operation processed;
+    /// reworked pieces are re-inspected at the same operation; only the last
+    /// operation's OK goes to FG stock; rejected pieces go to the scrap stock
+    /// with their weight (ScrapKg, required when rejected > 0).
+    ///     QCSteps/{subscID}?pendingOnly&amp;includeJobCard   QA operations with
+    ///         their position (the inspection form and the QC Pending list);
+    ///         an old job card shows as one row with stepSlNo 0.
     /// </summary>
     [Route("api/[controller]")]
     public class JobCardInspectionController : JobCardControllerBase
@@ -50,10 +60,22 @@ namespace EMSAPI.Controllers
                     ISNULL(x.RejectionReason, '')       AS rejectionReason,
                     ISNULL(x.InspType, 'Normal')        AS inspType,
                     x.Remarks                           AS remarks,
-                    CONVERT(char(10), x.CreatedOn, 23)  AS createdOn
+                    CONVERT(char(10), x.CreatedOn, 23)  AS createdOn,
+                    -- SQL 89
+                    CASE WHEN j.QCMode = 'S' THEN 'S' ELSE 'L' END AS qcMode,
+                    ISNULL(x.StepSlNo, 0)               AS stepSlNo,
+                    CASE WHEN x.StepSlNo IS NULL THEN ''
+                         ELSE CONCAT(x.StepSlNo, ' - ', LTRIM(RTRIM(ISNULL(op.MasterName, '')))) END AS stepLabel,
+                    CAST(CASE WHEN x.StepSlNo IS NOT NULL AND x.StepSlNo = lst.LastSlNo THEN 1 ELSE 0 END AS bit) AS isFinal,
+                    ISNULL(x.ScrapKg, 0)                AS scrapKg,
+                    ISNULL(p.PartWeight, 0)             AS partWeight
               FROM  dbo.JobCardInspection x
               JOIN  dbo.JobCardMst j ON j.MTransNo = x.JobCardTransNo
               LEFT JOIN dbo.PartMaster p ON p.MTransNo = j.PartNo
+              LEFT JOIN dbo.RoutingChartDtl rd ON rd.MTransNo = j.RouteNo AND rd.SlNo = x.StepSlNo AND rd.DeleteStatus = 'N'
+              LEFT JOIN dbo.OtherMaster op ON op.MTransNo = rd.Operation
+              OUTER APPLY (SELECT MAX(d.SlNo) AS LastSlNo FROM dbo.RoutingChartDtl d
+                            WHERE d.MTransNo = j.RouteNo AND d.DeleteStatus = 'N') lst
              WHERE  x.DeleteStatus = 'N'";
 
         [HttpGet("GetList/{subscID}")]
@@ -79,6 +101,53 @@ namespace EMSAPI.Controllers
         public Task<IActionResult> GetByJobCard([FromQuery] int MTransNo) =>
             RunQuery(InspectionSelect + " AND x.JobCardTransNo = @M ORDER BY x.InspDate, x.MTransNo",
                 Int("@M", MTransNo));
+
+        /// <summary>
+        /// SQL 89 — the QA operations of every live job card with their position:
+        /// processed there, inspected (first pass), awaiting inspection, rework
+        /// waiting for re-inspection, OK and rejected. A stage-wise job card has one
+        /// row per QA operation; an old job card one row (stepSlNo 0) for its single
+        /// inspection at the end. pendingOnly = only rows with something to inspect
+        /// (plus includeJobCard, the job card of the inspection being edited).
+        /// </summary>
+        [HttpGet("QCSteps/{subscID}")]
+        public Task<IActionResult> QCSteps(int subscID, [FromQuery] bool pendingOnly = false, [FromQuery] int includeJobCard = 0)
+        {
+            if (subscID <= 0) return Task.FromResult(BadRequestResult("Invalid Subscription."));
+            return RunQuery(@"
+                SELECT q.* FROM (
+                    SELECT j.MTransNo AS jobCardTransNo, j.JobCardNo AS jobCardNo, ISNULL(p.PartCode, '') AS partCode,
+                           ISNULL(p.PartName, '') AS partName, ISNULL(j.Grade, '') AS grade, j.Qty AS jobQty, 'S' AS qcMode,
+                           v.SlNo AS stepSlNo, CONCAT(v.SlNo, ' - ', v.OperationName) AS stepLabel,
+                           CAST(v.IsLast AS bit) AS isFinal,
+                           v.ProcessedQty AS processedQty, v.InspectedQty AS inspectedQty, v.AwaitingQCQty AS awaitingQty,
+                           v.ReworkPendingQty AS reworkPendingQty, v.ReworkInspectedQty AS reworkInspectedQty,
+                           v.OKQty AS okQty, v.RejectedQty AS rejectedQty, v.ScrapKg AS scrapKg,
+                           ISNULL(p.PartWeight, 0) AS partWeight,
+                           CONVERT(char(10), le.LastDate, 23) AS lastProcessedDate,
+                           DATEDIFF(day, le.LastDate, CAST(GETDATE() AS date)) AS daysWaiting
+                      FROM dbo.JobCardMst j
+                      JOIN dbo.VW_JobCardStep v ON v.JobCardTransNo = j.MTransNo AND v.IsInspection = 1
+                      LEFT JOIN dbo.PartMaster p ON p.MTransNo = j.PartNo
+                      OUTER APPLY (SELECT MAX(e.EntryDate) AS LastDate FROM dbo.JobCardEntry e
+                                    WHERE e.MTransNo = j.MTransNo AND e.StepSlNo = v.SlNo AND e.DeleteStatus = 'N') le
+                     WHERE j.SubscID = @S AND j.DeleteStatus = 'N' AND j.QCMode = 'S'
+                    UNION ALL
+                    SELECT j.MTransNo, j.JobCardNo, ISNULL(p.PartCode, ''), ISNULL(p.PartName, ''), ISNULL(j.Grade, ''), j.Qty, 'L',
+                           0, s.InspectionStep, CAST(1 AS bit),
+                           s.InspectionEligibleQty, s.InspectedQty, s.AwaitingInspectionQty,
+                           s.ReworkPendingQty, s.ReworkInspectedQty, s.OKQty, s.RejectedQty, CAST(0 AS NUMERIC(14, 3)),
+                           ISNULL(p.PartWeight, 0),
+                           CONVERT(char(10), s.LastEntryDate, 23), DATEDIFF(day, s.LastEntryDate, CAST(GETDATE() AS date))
+                      FROM dbo.JobCardMst j
+                      JOIN dbo.VW_JobCardSummary s ON s.JobCardTransNo = j.MTransNo
+                      LEFT JOIN dbo.PartMaster p ON p.MTransNo = j.PartNo
+                     WHERE j.SubscID = @S AND j.DeleteStatus = 'N' AND ISNULL(j.QCMode, 'L') <> 'S'
+                ) q
+                 WHERE @Pending = 0 OR q.awaitingQty > 0 OR q.reworkPendingQty > 0 OR q.jobCardTransNo = @Include
+                 ORDER BY q.jobCardNo, q.stepSlNo",
+                Int("@S", subscID), Int("@Pending", pendingOnly ? 1 : 0), Int("@Include", includeJobCard));
+        }
 
         /// <summary>Preview only — the save allocates the number under a lock.</summary>
         [HttpGet("GetMaxNo")]
@@ -136,34 +205,61 @@ namespace EMSAPI.Controllers
                 // A friendlier refusal than the SP's when the cap is exceeded.
                 var jc = await JobCardRow(r.JobCardNo);
                 if (jc == null || I(jc, "mTransNo") == 0) return ConflictResult("Select a job card.");
+                var stageQC = S(jc, "qcMode") == "S";   // SQL 89
                 // SQL 79: an inspection keeps its type; a new one is Normal unless asked for Rework.
-                var inspType = isUpdate
-                    ? S(await QueryOne("SELECT ISNULL(InspType, 'Normal') AS T FROM dbo.JobCardInspection WHERE MTransNo = @M",
-                        Int("@M", r.MTransNo)), "T")
+                // SQL 89: it also keeps its operation.
+                var saved = isUpdate
+                    ? await QueryOne("SELECT ISNULL(InspType, 'Normal') AS T, ISNULL(StepSlNo, 0) AS St FROM dbo.JobCardInspection WHERE MTransNo = @M",
+                        Int("@M", r.MTransNo))
+                    : null;
+                var inspType = saved != null ? S(saved, "T")
                     : (string.Equals(r.InspType, "Rework", StringComparison.OrdinalIgnoreCase) ? "Rework" : "Normal");
+                var step = stageQC ? (saved != null ? I(saved, "St") : r.StepSlNo) : 0;
+
+                string stepLabel;
+                decimal processed;
+                if (stageQC)
+                {
+                    var st = await QueryOne(@"
+                        SELECT CONCAT(v.SlNo, ' - ', v.OperationName) AS L, v.ProcessedQty AS P, v.IsInspection AS Q
+                          FROM dbo.VW_JobCardStep v WHERE v.JobCardTransNo = @J AND v.SlNo = @St",
+                        Int("@J", r.JobCardNo), Int("@St", step));
+                    if (st == null || I(st, "Q") != 1)
+                        return ConflictResult("Select the operation to inspect (an operation with QA on the job card's route).");
+                    stepLabel = S(st, "L");
+                    processed = D(st, "P");
+                    if (r.RejectedQty > 0 && (r.ScrapKg ?? 0) <= 0)
+                        return ConflictResult("Enter the scrap weight (kg) of the rejected pieces.");
+                }
+                else
+                {
+                    stepLabel = S(jc, "inspectionStepLabel");
+                    processed = D(jc, "inspectionEligibleQty");
+                }
+
                 var mine = await QueryOne(@"
                     SELECT ISNULL(SUM(CASE WHEN InspType = 'Normal' THEN InspectedQty ELSE 0 END), 0) AS Already,
                            ISNULL(SUM(ReworkQty), 0) AS ReworkMarked,
                            ISNULL(SUM(CASE WHEN InspType = 'Rework' THEN InspectedQty ELSE 0 END), 0) AS ReworkDone
                       FROM dbo.JobCardInspection
-                     WHERE JobCardTransNo = @J AND DeleteStatus = 'N' AND MTransNo <> @M",
-                    Int("@J", r.JobCardNo), Int("@M", isUpdate ? r.MTransNo : 0));
+                     WHERE JobCardTransNo = @J AND DeleteStatus = 'N' AND MTransNo <> @M AND ISNULL(StepSlNo, 0) = @St",
+                    Int("@J", r.JobCardNo), Int("@M", isUpdate ? r.MTransNo : 0), Int("@St", step));
+                var at = stageQC ? $" at operation {stepLabel}" : "";
                 if (inspType == "Rework")
                 {
                     var waiting = D(mine, "ReworkMarked") - D(mine, "ReworkDone");
                     if (r.InspectedQty > waiting)
                         return ConflictResult(
-                            $"Only {Q(Math.Max(0, waiting))} reworked pieces of {S(jc, "jobCardNo")} are waiting for re-inspection " +
+                            $"Only {Q(Math.Max(0, waiting))} reworked pieces of {S(jc, "jobCardNo")}{at} are waiting for re-inspection " +
                             $"({Q(D(mine, "ReworkMarked"))} marked Rework, {Q(D(mine, "ReworkDone"))} already re-inspected).");
                 }
                 else
                 {
                     var already = D(mine, "Already");
-                    var eligible = D(jc, "inspectionEligibleQty");
-                    if (already + r.InspectedQty > eligible)
+                    if (already + r.InspectedQty > processed)
                         return ConflictResult(
-                            $"Only {Q(Math.Max(0, eligible - already))} pieces of {S(jc, "jobCardNo")} are awaiting inspection " +
-                            $"({Q(eligible)} processed at step {S(jc, "inspectionStepLabel")}, {Q(already)} already inspected).");
+                            $"Only {Q(Math.Max(0, processed - already))} pieces of {S(jc, "jobCardNo")}{at} are awaiting inspection " +
+                            $"({Q(processed)} processed at step {stepLabel}, {Q(already)} already inspected).");
                 }
 
                 var result = await db.CallJobCardInspectionSP(new SP_JobCardInspection
@@ -182,6 +278,8 @@ namespace EMSAPI.Controllers
                     UserNo = r.CreatedBy,
                     SubscID = r.SubscID,
                     InspType = inspType,
+                    StepSlNo = stageQC ? step : null,
+                    ScrapKg = stageQC && r.RejectedQty > 0 ? r.ScrapKg : null,
                 });
                 if (result.ID == 0) return ConflictResult(result.Message);
 

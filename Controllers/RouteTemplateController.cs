@@ -86,7 +86,8 @@ namespace EMSAPI.Controllers
                            ISNULL(m.MachineCode, '')      AS machineCode,
                            ISNULL(m.MachineName, '')      AS machineName,
                            d.TimeMin                      AS timeMin,
-                           d.SetupMin                     AS setupMin
+                           d.SetupMin                     AS setupMin,
+                           ISNULL(d.QCRequired, 'N')      AS qcRequired
                       FROM dbo.RouteTemplateDtl d
                       JOIN dbo.RouteTemplateMst t ON t.MTransNo = d.MTransNo AND t.DeleteStatus = 'N'
                       LEFT JOIN dbo.OtherMaster om ON om.MTransNo = d.Operation
@@ -119,6 +120,11 @@ namespace EMSAPI.Controllers
                 var res = await CallTemplateSP(status == "Update" ? r.MTransNo : 0, r.TemplateName, r.BatchQty, r.PostForgeDays,
                     r.Remarks, steps, r.UserNo, r.SubscID, status, null);
                 if (res.ID == 0) return ConflictResult(res.Message);
+                // SQL 89: QA tick per step (the last always). The template is saved;
+                // a failure here only leaves the ticks at their default.
+                var qcJson = JsonSerializer.Serialize((r.Steps ?? new()).Select(s => new { qcRequired = s.QCRequired == "Y" ? "Y" : "N" }));
+                var qc = await db.CallRouteQCFieldsSP('T', res.ID, qcJson, r.UserNo, r.SubscID);
+                if (qc.ID == 0) return ConflictResult(qc.Message);
                 return OkResult(new { ID = res.ID }, res.Message);
             }
             catch (Exception ex) { return ErrorResult(ex); }
@@ -164,7 +170,7 @@ namespace EMSAPI.Controllers
                     new SqlParameter("@T", r.TemplateNo), new SqlParameter("@S", r.SubscID))).FirstOrDefault();
                 if (tpl == null) return NotFoundResult("Template not found.");
                 var steps = await db.PmQueryRowsAsync(
-                    "SELECT Operation, MachineNo, TimeMin, SetupMin FROM dbo.RouteTemplateDtl WHERE MTransNo = @T ORDER BY SlNo",
+                    "SELECT Operation, MachineNo, TimeMin, SetupMin, ISNULL(QCRequired, 'N') AS QCRequired FROM dbo.RouteTemplateDtl WHERE MTransNo = @T ORDER BY SlNo",
                     new SqlParameter("@T", r.TemplateNo));
                 if (steps.Count == 0) return ConflictResult("The template has no steps.");
 
@@ -178,6 +184,7 @@ namespace EMSAPI.Controllers
                     timeMin = Convert.ToDecimal(s["TimeMin"]),
                 }));
                 var setupJson = JsonSerializer.Serialize(steps.Select(s => new { setupMin = Convert.ToDecimal(s["SetupMin"]) }));
+                var qcJson = JsonSerializer.Serialize(steps.Select(s => new { qcRequired = Convert.ToString(s["QCRequired"]) }));   // SQL 89
 
                 var created = new List<object>();
                 var skipped = new List<object>();
@@ -240,6 +247,9 @@ namespace EMSAPI.Controllers
 
                         var su = await db.CallRoutingChartPlanFieldsSP(mst.ID, null, setupJson, r.UserNo, r.SubscID);
                         if (su.ID == 0) { await tx.RollbackAsync(); skipped.Add(new { partNo, partCode = code, grade, reason = su.Message }); continue; }
+
+                        var qc = await db.CallRouteQCFieldsSP('R', mst.ID, qcJson, r.UserNo, r.SubscID);
+                        if (qc.ID == 0) { await tx.RollbackAsync(); skipped.Add(new { partNo, partCode = code, grade, reason = qc.Message }); continue; }
 
                         await tx.CommitAsync();
                         created.Add(new { partNo, partCode = code, grade, routeNo = mst.ID, routeName });

@@ -93,6 +93,11 @@ namespace EMSAPI.Controllers
                     s.InspectionCount                       AS inspectionCount,
                     s.RMIssuedQty                           AS rmIssuedQty,
                     s.RMBalanceQty                          AS rmBalanceQty,
+                    s.QCMode                                AS qcMode,           -- SQL 89: 'S' stage-wise, 'L' old
+                    s.FinalOKQty                            AS finalOkQty,
+                    s.QCPendingQty                          AS qcPendingQty,
+                    s.ScrapKg                               AS scrapKg,
+                    ISNULL(p.PartWeight, 0)                 AS partWeight,
                     CONVERT(char(10), j.CreatedOn, 23)      AS createdOn
               FROM  dbo.JobCardMst j
               JOIN  dbo.VW_JobCardSummary s ON s.JobCardTransNo = j.MTransNo
@@ -128,7 +133,17 @@ namespace EMSAPI.Controllers
                     v.BalanceQty        AS balanceQty,
                     v.StepState         AS state,
                     CAST(CASE WHEN v.SlNo = s.CurrentSlNo THEN 1 ELSE 0 END AS bit) AS isCurrent,
-                    CAST(v.IsInspection AS bit) AS isInspection
+                    CAST(v.IsInspection AS bit) AS isInspection,
+                    -- SQL 89: stage-wise QA
+                    v.QCMode            AS qcMode,
+                    CAST(v.IsLast AS bit) AS isLast,
+                    v.TargetQty         AS targetQty,
+                    v.PassedQty         AS passedQty,
+                    v.InspectedQty      AS inspectedQty,
+                    v.OKQty             AS okQty,
+                    v.RejectedQty       AS rejectedQty,
+                    v.AwaitingQCQty     AS awaitingQcQty,
+                    v.ReworkPendingQty  AS reworkPendingQty
               FROM  dbo.VW_JobCardStep v
               JOIN  dbo.VW_JobCardSummary s ON s.JobCardTransNo = v.JobCardTransNo
              WHERE  v.JobCardTransNo = @MTransNo

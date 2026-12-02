@@ -137,6 +137,14 @@ namespace EMSAPI.Models
 
         public string? ItemRemarks { get; set; }
 
+        // SQL 88: what happens to the returned pieces (Stock + Rework + Scrap = ReturnQty).
+        public decimal? StockQty { get; set; }
+        public decimal? ReworkQty { get; set; }
+        public decimal? ScrapQty { get; set; }
+        public decimal? ScrapKg { get; set; }
+        public string? ReworkReason { get; set; }
+        public string? ScrapReason { get; set; }
+
         public string? SystemIP { get; set; }
         public int? CreatedBy { get; set; }
         public DateTime? CreatedOn { get; set; }
@@ -166,6 +174,14 @@ namespace EMSAPI.Models
         public decimal? GSTP { get; set; }
         public decimal? TotalValue { get; set; }
         public string? ItemRemarks { get; set; }
+
+        // SQL 88: what happens to the returned pieces (Stock + Rework + Scrap = ReturnQty).
+        public decimal? StockQty { get; set; }
+        public decimal? ReworkQty { get; set; }
+        public decimal? ScrapQty { get; set; }
+        public decimal? ScrapKg { get; set; }
+        public string? ReworkReason { get; set; }
+        public string? ScrapReason { get; set; }
 
         public string? SystemIP { get; set; }
         public int? CreatedBy { get; set; }

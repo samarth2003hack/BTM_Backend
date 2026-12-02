@@ -7,6 +7,7 @@ namespace EMSAPI.Models
         public int MachineNo { get; set; }
         public decimal TimeMin { get; set; }
         public decimal? SetupMin { get; set; }
+        public string? QCRequired { get; set; }   // SQL 89
     }
 
     /// <summary>POST api/RouteTemplate/Save — Status 'Insert' | 'Update'.</summary>

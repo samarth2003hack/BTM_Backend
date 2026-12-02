@@ -37,7 +37,7 @@ namespace EMSAPI.Controllers
                     SELECT s.PartNo AS partNo, LTRIM(RTRIM(ISNULL(s.Grade, ''))) AS grade,
                            ISNULL(p.PartCode, '') AS partCode, ISNULL(p.PartName, '') AS partName,
                            SUM(CASE WHEN s.DocDate < @From OR s.TxnType = 'OPENING' THEN ISNULL(s.InQty, 0) - ISNULL(s.OutQty, 0) ELSE 0 END) AS opening,
-                           SUM(CASE WHEN s.DocDate BETWEEN @From AND @To AND s.TxnType IN ('GRN', 'RETURN', 'PRODUCTION') THEN ISNULL(s.InQty, 0) ELSE 0 END) AS receipt,
+                           SUM(CASE WHEN s.DocDate BETWEEN @From AND @To AND s.TxnType IN ('GRN', 'RETURN', 'PRODUCTION', 'SRETURN', 'REWORK') THEN ISNULL(s.InQty, 0) ELSE 0 END) AS receipt,
                            SUM(CASE WHEN s.DocDate BETWEEN @From AND @To AND s.TxnType <> 'OPENING' THEN ISNULL(s.OutQty, 0) ELSE 0 END) AS issued,
                            MAX(ISNULL(ep.q, 0)) AS endPiece,
                            STRING_AGG(CASE WHEN s.DocDate BETWEEN @From AND @To AND s.TxnType = 'GRN'

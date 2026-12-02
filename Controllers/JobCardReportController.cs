@@ -165,6 +165,9 @@ namespace EMSAPI.Controllers
                 -- steps with no inspection (or any other step) stay a single row with blank inspection columns.
                 LEFT JOIN dbo.JobCardInspection i
                        ON i.JobCardTransNo = c.MTransNo AND i.DeleteStatus = 'N' AND v.IsInspection = 1
+                      -- SQL 89: a stage-wise job card's inspection sits on its own operation;
+                      -- an old job card's (no operation) on the single inspection step.
+                      AND (i.StepSlNo = v.SlNo OR (i.StepSlNo IS NULL AND v.QCMode = 'L'))
                 OUTER APPLY (
                     SELECT MAX(x.EntryDate) AS LastEntryDate
                     FROM dbo.JobCardEntry x

@@ -66,6 +66,16 @@ namespace EMSAPI.Models
                 PfInt("@UserNo", userNo),
                 PfInt("@SubscID", subscID));
 
+        // ── SP_RouteQCFields (SQL 89) — QA tick per step of a route ('R') or template ('T'),
+        //    stepsJson [{ qcRequired }] in step order; the last step is always 'Y'.
+        public Task<(int ID, string Message)> CallRouteQCFieldsSP(char kind, int mTransNo, string stepsJson, int userNo, int subscID) =>
+            CallPlanFieldsSP("SP_RouteQCFields",
+                PfStr("@Kind", kind.ToString(), 1),
+                PfInt("@MTransNo", mTransNo),
+                new SqlParameter("@Steps", SqlDbType.NVarChar, -1) { Value = stepsJson },
+                PfInt("@UserNo", userNo),
+                PfInt("@SubscID", subscID));
+
         // ── SP_ConvBOMPlanFields ─────────────────────────────────────────
         public Task<(int ID, string Message)> CallConvBOMPlanFieldsSP(
             int mTransNo, decimal? barDia, decimal? cutLength, decimal? yieldPct, int userNo, int subscID) =>

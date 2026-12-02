@@ -402,6 +402,9 @@ namespace EMSAPI.Controllers
                 JOIN dbo.JobCardMst j ON j.MTransNo = i.JobCardTransNo
                 WHERE j.SubscID = @SubscID AND j.DeleteStatus = 'N' AND i.DeleteStatus = 'N'
                   AND j.OAYear = @Year AND j.OANo = @No AND j.OAID = @Line
+                  -- SQL 89: a stage-wise job card's final inspection is at its last operation.
+                  AND (i.StepSlNo IS NULL OR i.StepSlNo = (SELECT MAX(rd.SlNo) FROM dbo.RoutingChartDtl rd
+                                                            WHERE rd.MTransNo = j.RouteNo AND rd.DeleteStatus = 'N'))
                 ORDER BY i.InspDate, i.MTransNo",
                 K(k));
             return MakeStage(k.Qty, docs);

@@ -113,6 +113,8 @@ namespace EMSAPI.Models
                 new SqlParameter("@DeleteReason",   SqlDbType.VarChar, 250) { Value = JcValue(dto.DeleteReason) },
                 new SqlParameter("@SubscID",        SqlDbType.Int)          { Value = dto.SubscID },
                 new SqlParameter("@InspType",       SqlDbType.VarChar,  10) { Value = dto.InspType == "Rework" ? "Rework" : "Normal" },
+                new SqlParameter("@StepSlNo",       SqlDbType.Int)          { Value = dto.StepSlNo is > 0 ? dto.StepSlNo.Value : DBNull.Value },
+                new SqlParameter("@ScrapKg",        SqlDbType.Decimal)      { Value = (object?)dto.ScrapKg ?? DBNull.Value, Precision = 14, Scale = 3 },
             };
 
             await Database.ExecuteSqlRawAsync("""
@@ -122,7 +124,7 @@ namespace EMSAPI.Models
                     @InspectedQty = @InspectedQty, @OKQty = @OKQty, @ReworkQty = @ReworkQty,
                     @RejectedQty = @RejectedQty, @Remarks = @Remarks, @SystemIP = @SystemIP,
                     @UserNo = @UserNo, @DeleteReason = @DeleteReason, @SubscID = @SubscID,
-                    @InspType = @InspType
+                    @InspType = @InspType, @StepSlNo = @StepSlNo, @ScrapKg = @ScrapKg
                 """, p);
 
             return JcResult(id, msg);

@@ -91,6 +91,7 @@ INSERT INTO @Map VALUES
     ('Modules/Sales/PackingSlip.html',                 'Sales', 100, NULL),
     ('Modules/Sales/SalesInvoice.html',                'Sales', 110, NULL),
     ('Modules/Sales/SalesReturns.html',                'Sales', 120, NULL),
+    ('Modules/Sales/ReturnRework.html',                'Sales', 125, NULL),   -- SQL 88
     ('Modules/SalesReports/LeadReport.html',           'Sales', 200, NULL),
     ('Modules/SalesReports/EnquiryReport.html',        'Sales', 210, NULL),
     ('Modules/SalesReports/EnqAttachmentView.html',    'Sales', 220, NULL),
@@ -104,6 +105,7 @@ INSERT INTO @Map VALUES
     ('Modules/SalesReports/PackingSlipReport.html',    'Sales', 300, NULL),
     ('Modules/SalesReports/SalesReport.html',          'Sales', 310, NULL),
     ('Modules/SalesReports/SalesReturnReport.html',    'Sales', 320, NULL),
+    ('Modules/SalesReports/ReworkPendingReport.html',  'Sales', 325, NULL),   -- SQL 88
     -- Purchase
     ('Modules/Purchase/PurchaseRequisition.html',               'Purchase',  10, NULL),
     ('Modules/Purchase/PRApproval.html',                        'Purchase',  20, NULL),
@@ -127,6 +129,7 @@ INSERT INTO @Map VALUES
     ('Modules/PurchaseReports/RGPInwardReport.html',            'Purchase', 310, NULL),
     ('Modules/PurchaseReports/StockReports.html',               'Purchase', 320, NULL),
     ('Modules/PurchaseReports/RMStockStatement.html',           'Purchase', 330, NULL),
+    ('Modules/PurchaseReports/ScrapStockReport.html',           'Purchase', 340, NULL),   -- SQL 88
     -- Planning
     ('Modules/Masters/WorkCalendar.html',                       'Planning',  10, NULL),
     ('Modules/Production/ProductionPlan.html',                  'Planning',  20, NULL),
@@ -156,9 +159,11 @@ INSERT INTO @Map VALUES
     ('Modules/Store/RGPInward.html',                            'Store',  70, NULL),
     ('Modules/Store/CustomerMaterialInward.html',               'Store',  80, NULL),
     ('Modules/Store/OpeningStock.html',                         'Store',  90, NULL),
+    ('Modules/Store/ScrapDisposal.html',                        'Store', 100, NULL),   -- SQL 88
     -- Quality
     ('Modules/Quality/GRNQC.html',                              'Quality',  10, NULL),
     ('Modules/Quality/GRNNCClosure.html',                       'Quality',  20, NULL),
+    ('Modules/Quality/QCPending.html',                          'Quality',  25, NULL),   -- SQL 89
     ('Modules/Quality/JobCardInspection.html',                  'Quality',  30, NULL),
     -- Maintenance
     ('Modules/Maintenance/PMCheckSheet.html',                   'Maintenance', 10, NULL),

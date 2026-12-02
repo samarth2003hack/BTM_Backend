@@ -84,6 +84,8 @@ namespace EMSAPI.Models
         public decimal RejectedQty { get; set; }
         public string? RejectionReason { get; set; }   // Other Master 'Rejection Reason' (SQL 58)
         public string? InspType { get; set; }          // SQL 79: 'Normal' | 'Rework'; kept on Update
+        public int StepSlNo { get; set; }              // SQL 89: the QA operation (stage-wise job cards; kept on Update)
+        public decimal? ScrapKg { get; set; }          // SQL 89: weight of the rejected pieces (stage-wise job cards)
         public string? Remarks { get; set; }
         public int CreatedBy { get; set; }
         public int SubscID { get; set; }
@@ -138,5 +140,9 @@ namespace EMSAPI.Models
         public int SubscID { get; set; }
         /// <summary>SQL 79: 'Normal' (first pass) or 'Rework' (re-inspection of reworked pieces).</summary>
         public string InspType { get; set; } = "Normal";
+        /// <summary>SQL 89: the QA operation inspected (stage-wise job cards); null for old job cards.</summary>
+        public int? StepSlNo { get; set; }
+        /// <summary>SQL 89: weight (kg) of the rejected pieces, to the scrap stock.</summary>
+        public decimal? ScrapKg { get; set; }
     }
 }
