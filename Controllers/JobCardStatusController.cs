@@ -198,7 +198,8 @@ namespace EMSAPI.Controllers
                     var a = MinutesOf(e.StartTime);
                     var b = MinutesOf(e.EndTime);
                     if (a < 0 || b < 0) return ConflictResult($"{label}: enter valid start and end times.");
-                    if (b <= a) return ConflictResult($"{label}: End Time must be after Start Time.");
+                    // End earlier than Start = the run crossed midnight (night shift); only equal times are invalid.
+                    if (b == a) return ConflictResult($"{label}: End Time cannot be the same as Start Time.");
                     if (e.SettingMin < 0 || e.IdleMin < 0) return ConflictResult($"{label}: setting and idle time cannot be negative.");
                     if (e.Qty <= 0) return ConflictResult($"{label}: Process Quantity must be greater than zero.");
                     if (stageQC) e.RejectedQty = 0;   // SQL 89: QA records rejects, not the operator
