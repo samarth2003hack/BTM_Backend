@@ -99,7 +99,11 @@ namespace EMSAPI.Controllers
             if (!isUpdate && dto.Status != "Insert") return BadRequestResult("Status must be 'Insert' or 'Update'.");
             if (isUpdate && dto.MTransNo <= 0) return BadRequestResult("Invalid breakdown.");
 
-            var now = MaintRules.Now;
+            // India time (UTC+05:30, no DST), whatever time zone the server runs in:
+            // the times typed on the page are India times, so "not in the future"
+            // must be judged against India's clock, not the server's local one.
+            var utcNow = DateTime.UtcNow.AddMinutes(330);
+            var now = new DateTime(utcNow.Year, utcNow.Month, utcNow.Day, utcNow.Hour, utcNow.Minute, 0);
             var st = MaintRules.Text(dto.BreakdownStatus);
             if (st == "") st = "Open";
             var type = MaintRules.Text(dto.BreakdownType);
