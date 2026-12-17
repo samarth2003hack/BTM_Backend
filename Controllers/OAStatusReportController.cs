@@ -108,7 +108,8 @@ namespace EMSAPI.Controllers
                            ISNULL(d.MocDescription, '')                 AS moc,
                            ISNULL(d.Qty, 0)                             AS oaQty,
                            COALESCE(NULLIF(LTRIM(RTRIM(d.Unit)), ''),
-                                    p.PrimaryUnit, '')                  AS unit
+                                    p.PrimaryUnit, '')                  AS unit,
+                           ISNULL(p.ExcessPct, 0)                       AS excessPct
                     FROM dbo.OADtl d
                     JOIN dbo.OAMst m ON m.MTransNo = d.MTransNo
                     LEFT JOIN dbo.PartMaster p ON p.MTransNo = d.PartNo
@@ -124,6 +125,14 @@ namespace EMSAPI.Controllers
                         Convert.ToInt32(line["oaId"]), Convert.ToInt32(line["transSlNo"]),
                         Convert.ToInt32(line["partNo"] ?? 0), Dec(line["oaQty"]));
 
+                    // SQL 90: the part's Extra / Short Allowed % — job card to invoice
+                    // count as Done once they reach OA qty × (1 − %).
+                    var pct    = Dec(line["excessPct"]);
+                    var minQty = OaQtyTolerance.Min(k.Qty, pct);
+                    var maxQty = OaQtyTolerance.Max(k.Qty, pct);
+                    k = k with { DoneAt = minQty };
+                    var inv = await StageInv(con, k);
+
                     line["stages"] = new Dictionary<string, object>
                     {
                         ["CONVBOM"] = await StageConvBOM(con, k),
@@ -132,8 +141,17 @@ namespace EMSAPI.Controllers
                         ["PROD"]    = await StageProd(con, k),
                         ["INSP"]    = await StageInsp(con, k),
                         ["PACK"]    = await StagePack(con, k),
-                        ["INV"]     = await StageInv(con, k),
+                        ["INV"]     = inv,
                     };
+                    line["allowedRange"] = pct > 0
+                        ? $"{QtyText(minQty)} – {QtyText(maxQty)} (±{QtyText(pct)} %)"
+                        : "";
+                    // Invoiced above / below the order once the line is complete.
+                    var invQty = (decimal?)inv.GetType().GetProperty("qty")?.GetValue(inv) ?? 0m;
+                    var diff   = invQty - k.Qty;
+                    line["overShort"] = invQty >= minQty && diff != 0
+                        ? (diff > 0 ? "+" : "−") + QtyText(Math.Abs(diff))
+                        : "";
                     line.Remove("transSlNo");
                     line.Remove("partNo");
                 }
@@ -360,7 +378,7 @@ namespace EMSAPI.Controllers
                   AND j.OAYear = @Year AND j.OANo = @No AND j.OAID = @Line
                 ORDER BY j.JobDate, j.MTransNo",
                 K(k));
-            return MakeStage(k.Qty, docs);
+            return MakeStage(k.Qty, docs, k.DoneAt);
         }
 
         // Output of each job card = what its LAST route step processed.
@@ -384,7 +402,7 @@ namespace EMSAPI.Controllers
                   AND v.ProcessedQty > 0
                 ORDER BY j.JobDate, j.MTransNo",
                 K(k));
-            return MakeStage(k.Qty, docs);
+            return MakeStage(k.Qty, docs, k.DoneAt);
         }
 
         // Inspection counts the OK qty; the note carries rework / rejected.
@@ -407,7 +425,7 @@ namespace EMSAPI.Controllers
                                                             WHERE rd.MTransNo = j.RouteNo AND rd.DeleteStatus = 'N'))
                 ORDER BY i.InspDate, i.MTransNo",
                 K(k));
-            return MakeStage(k.Qty, docs);
+            return MakeStage(k.Qty, docs, k.DoneAt);
         }
 
         private async Task<object> StagePack(DbConnection con, OAKey k)
@@ -429,7 +447,7 @@ namespace EMSAPI.Controllers
                 GROUP BY pm.MTransNo, pm.DocSeries, pm.DocNo, pm.DocDate
                 ORDER BY pm.DocDate, pm.DocNo",
                 K(k));
-            return MakeStage(k.Qty, docs);
+            return MakeStage(k.Qty, docs, k.DoneAt);
         }
 
         // Invoice lines point at the OA line by its TransSlNo (STxnDtl.LinkNo).
@@ -451,7 +469,7 @@ namespace EMSAPI.Controllers
                 GROUP BY sm.MTransNo, sm.DocSeries, sm.DocNo, sm.DocDate
                 ORDER BY sm.DocDate, sm.DocNo",
                 K(k));
-            return MakeStage(k.Qty, docs);
+            return MakeStage(k.Qty, docs, k.DoneAt);
         }
 
         // ============================================================
@@ -524,7 +542,10 @@ namespace EMSAPI.Controllers
         // ============================================================
 
         /// <summary>Identifies one OA line and what is required of it.</summary>
-        private sealed record OAKey(int SubscID, int Year, int No, int Line, int Trans, int PartNo, decimal Qty);
+        // DoneAt (SQL 90): the qty at which a stage counts as Done — OA qty less the
+        // part's Extra / Short Allowed %; null = the full Qty.
+        private sealed record OAKey(int SubscID, int Year, int No, int Line, int Trans, int PartNo, decimal Qty,
+                                    decimal? DoneAt = null);
 
         // Fresh parameters for every query (a SqlParameter can only belong to one command).
         private static SqlParameter[] K(OAKey k) => new[]
@@ -588,14 +609,19 @@ namespace EMSAPI.Controllers
 
         private static decimal Dec(object? v) => v == null ? 0m : Convert.ToDecimal(v);
 
+        private static string QtyText(decimal v) =>
+            v.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+
         // Stage from its documents: qty = sum of document qty.
-        private static object MakeStage(decimal req, List<Dictionary<string, object?>> docs) =>
-            MakeStage(req, docs.Sum(d => Dec(d["qty"])), docs);
+        private static object MakeStage(decimal req, List<Dictionary<string, object?>> docs, decimal? doneAt = null) =>
+            MakeStage(req, docs.Sum(d => Dec(d["qty"])), docs, doneAt);
 
         // Stage with an explicit achieved qty (documents are shown for reference only).
-        private static object MakeStage(decimal req, decimal qty, List<Dictionary<string, object?>> docs)
+        private static object MakeStage(decimal req, decimal qty, List<Dictionary<string, object?>> docs,
+                                        decimal? doneAt = null)
         {
-            var status = qty <= 0 ? "Pending" : (qty + 0.0005m >= req ? "Done" : "Partial");
+            var done   = qty + 0.0005m >= (doneAt ?? req);
+            var status = qty <= 0 ? "Pending" : (done ? "Done" : "Partial");
             return new
             {
                 status,
@@ -607,7 +633,7 @@ namespace EMSAPI.Controllers
                     note = d["note"]?.ToString() ?? ""
                 }).ToList(),
                 qty,
-                bal = Math.Max(0m, req - qty)
+                bal = done ? 0m : Math.Max(0m, req - qty)
             };
         }
 

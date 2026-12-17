@@ -1,4 +1,4 @@
-using EMSAPI.Models;
+﻿using EMSAPI.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -1143,6 +1143,435 @@ namespace EMSAPI.Controllers
 
                 return data;
             }
+        }
+
+        // ============================================================
+        // DRILL-DOWN — the records behind one figure on the page.
+        //
+        //     GET api/PurchaseDashboard/GetDrill/{subscID}?metric=…&asOfDate=YYYY-MM-DD&key=…
+        //
+        // Each metric uses the rules of the figure it opens (the queries in
+        // BuildDashboard above), so the list adds up to that figure. Read live,
+        // not from the dashboard cache: a list can be a few minutes newer than
+        // a cached figure, and its own totals say what it holds now.
+        //
+        //   grn-today / grn-yesterday / grn-month   lines of confirmed GRNs (Daily view)
+        //   grn-fy / grn-inspected / grn-passed     GRNs this year (Received, Accepted at QC, QC First-Pass)
+        //   po-month / po-fy                        approved POs (POs Raised This Month, Purchases)
+        //   po-open / po-open-overdue / po-open-week  PO lines still to receive; key = supplier
+        //   pr-open / pr-approval                   requisitions open now (any date)
+        //   pr-fy / pr-fy-approved / pr-fy-ordered  requisitions raised this year
+        // ============================================================
+        [HttpGet("GetDrill/{subscID}")]
+        public async Task<IActionResult> GetDrill(int subscID, [FromQuery] string? metric,
+            [FromQuery] DateTime? asOfDate = null, [FromQuery] string? key = null)
+        {
+            if (subscID <= 0)
+                return BadRequestResult("Invalid Subscription.");
+
+            var asOf = (asOfDate ?? DateTime.Today).Date;
+            var fyStart = new DateTime(asOf.Month >= 4 ? asOf.Year : asOf.Year - 1, 4, 1);
+            var monthStart = new DateTime(asOf.Year, asOf.Month, 1);
+            var yesterday = asOf.AddDays(-1);
+            var fy = $"FY {fyStart.Year}-{(fyStart.Year + 1) % 100:00}";
+            key = (key ?? "").Trim();
+
+            try
+            {
+                var con = db.Database.GetDbConnection();
+                if (con.State != ConnectionState.Open)
+                    await con.OpenAsync();
+
+                DrillList? list = (metric ?? "").Trim().ToLowerInvariant() switch
+                {
+                    "grn-today" => await DrillGrnLines(con, subscID, asOf, asOf, "Material Received Today"),
+                    "grn-yesterday" => await DrillGrnLines(con, subscID, yesterday, yesterday, "Material Received Yesterday"),
+                    "grn-month" => await DrillGrnLines(con, subscID, monthStart, asOf, "Material Received This Month"),
+                    "grn-fy" => await DrillGrns(con, subscID, fyStart, asOf, "", "GRNs — " + fy),
+                    "grn-inspected" => await DrillGrns(con, subscID, fyStart, asOf, "inspected", "GRNs Inspected at QC — " + fy),
+                    "grn-passed" => await DrillGrns(con, subscID, fyStart, asOf, "passed", "GRNs Passed QC with no NC — " + fy),
+                    "po-month" => await DrillPos(con, subscID, monthStart, asOf, "POs Raised This Month"),
+                    "po-fy" => await DrillPos(con, subscID, fyStart, asOf, "Purchase Orders — " + fy),
+                    "po-open" => await DrillOpenPoLines(con, subscID, asOf, "", key),
+                    "po-open-overdue" => await DrillOpenPoLines(con, subscID, asOf, "Overdue", key),
+                    "po-open-week" => await DrillOpenPoLines(con, subscID, asOf, "Due This Week", key),
+                    "pr-open" => await DrillPrs(con, subscID, fyStart, asOf, "open", "Open Requisitions"),
+                    "pr-approval" => await DrillPrs(con, subscID, fyStart, asOf, "approval", "Requisitions Awaiting Approval"),
+                    "pr-fy" => await DrillPrs(con, subscID, fyStart, asOf, "fy", "Requisitions Raised — " + fy),
+                    "pr-fy-approved" => await DrillPrs(con, subscID, fyStart, asOf, "fy-approved", "Requisitions Approved — " + fy),
+                    "pr-fy-ordered" => await DrillPrs(con, subscID, fyStart, asOf, "fy-ordered", "Requisitions Converted to PO — " + fy),
+                    _ => null
+                };
+                if (list == null)
+                    return BadRequestResult("This figure has no list behind it: " + metric);
+                return OkResult(list, "Data found.");
+            }
+            catch (Exception ex)
+            {
+                return ErrorResult(ex);
+            }
+        }
+
+        private static SqlParameter[] DrillParams(int subscID, DateTime from, DateTime to, DateTime asOf) => new[]
+        {
+            new SqlParameter("@SubscID", SqlDbType.Int) { Value = subscID },
+            new SqlParameter("@From", SqlDbType.Date) { Value = from },
+            new SqlParameter("@To", SqlDbType.Date) { Value = to },
+            new SqlParameter("@AsOf", SqlDbType.Date) { Value = asOf }
+        };
+
+        /// <summary>"&lt;series&gt;-097", plus " / Amd n" for an amended document.</summary>
+        private static string RefAmd(string series, int docNo, int amdNo) =>
+            Ref(series, docNo) + (amdNo > 0 ? " / Amd " + amdNo.ToString(CultureInfo.InvariantCulture) : "");
+
+        // Lines of the confirmed GRNs dated from..to — the Daily view's
+        // Received Today / Yesterday / This Month (3.21; value = GRN NetValue).
+        private async Task<DrillList> DrillGrnLines(DbConnection con, int subscID, DateTime from, DateTime to, string title)
+        {
+            var head = (await Rows(con, @"
+                SELECT COUNT(*) AS grns, SUM(ISNULL(m.NetValue, 0) * " + Rate + @") AS val
+                FROM dbo.GRNMst m
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.LockStatus = 'Y'
+                  AND m.DocDate BETWEEN @From AND @To", DrillParams(subscID, from, to, to))).First();
+
+            var rows = await Rows(con, @"
+                SELECT m.DocSeries AS docSeries, m.DocNo AS docNo, CONVERT(char(10), m.DocDate, 23) AS docDate,
+                       po.DocSeries AS poSeries, po.DocNo AS poNo, m.TargetType AS targetType,
+                       m.VendorName AS supplier, ISNULL(m.RefNo, '') AS billNo,
+                       COALESCE(NULLIF(d.PartDescription, ''), d.PartCode, '') AS part,
+                       ISNULL(d.Grade, '') AS grade,
+                       ISNULL(d.RecQty, 0) AS recQty, ISNULL(d.AccQty, 0) AS accQty, ISNULL(d.RejQty, 0) AS rejQty,
+                       ISNULL(d.Unit, '') AS uom,
+                       " + LineUnitValue + @" * ISNULL(d.BillQty, 0) * " + Rate + @" AS value,
+                       CASE WHEN m.GRNType IN ('Q', 'C') THEN 'Inspected' ELSE 'Pending QC' END AS qc
+                FROM dbo.GRNMst m
+                JOIN dbo.GRNDtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                LEFT JOIN dbo.POMst po ON m.TargetType = 'PO' AND po.MTransNo = m.TargetTransNo
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.LockStatus = 'Y'
+                  AND m.DocDate BETWEEN @From AND @To
+                ORDER BY m.DocDate, m.DocNo, d.SlNo", DrillParams(subscID, from, to, to));
+
+            var lines = rows.Select(r => (object)new
+            {
+                grnNo = Ref(Str(r, "docSeries"), Int(r, "docNo")),
+                docDate = Str(r, "docDate"),
+                poNo = Int(r, "poNo") > 0 ? Ref(Str(r, "poSeries"), Int(r, "poNo"))
+                     : (Str(r, "targetType") == "" ? "Direct" : Str(r, "targetType")),
+                supplier = Str(r, "supplier"),
+                billNo = Str(r, "billNo"),
+                part = Str(r, "part"),
+                grade = Str(r, "grade") == "-" ? "" : Str(r, "grade"),
+                recQty = Dec(r, "recQty"),
+                // Accepted means nothing until QC has looked at the line.
+                accQty = Str(r, "qc") == "Inspected" ? Dec(r, "accQty") : (decimal?)null,
+                rejQty = Dec(r, "rejQty"),
+                uom = Str(r, "uom"),
+                value = Round(Dec(r, "value")),
+                qc = Str(r, "qc")
+            }).ToList();
+
+            var grnValue = Round(Dec(head, "val"));
+            var lineValue = Round(rows.Sum(r => Dec(r, "value")));
+            var list = DrillList.Of(title, DrillList.Period(from, to) + " · every line of the confirmed GRNs",
+                    new[]
+                    {
+                        new DrillColumn("grnNo", "GRN No"),
+                        new DrillColumn("docDate", "GRN Date", "date"),
+                        new DrillColumn("poNo", "PO No"),
+                        new DrillColumn("supplier", "Supplier"),
+                        new DrillColumn("billNo", "Bill No"),
+                        new DrillColumn("part", "Material"),
+                        new DrillColumn("grade", "Grade"),
+                        new DrillColumn("recQty", "Received", "qty", true),
+                        new DrillColumn("accQty", "Accepted", "qty", true),
+                        new DrillColumn("rejQty", "Rejected", "qty", true),
+                        new DrillColumn("uom", "UOM"),
+                        new DrillColumn("value", "Line Value", "money", true),
+                        new DrillColumn("qc", "QC", "status")
+                    }, lines)
+                .With("GRNs", Int(head, "grns"))
+                .With("Lines", lines.Count)
+                .With("GRN value", grnValue, "money")
+                .Link("../PurchaseReports/GRNReport.html", "GRN Report");
+            if (Math.Abs(grnValue - lineValue) >= 1)
+                list.Because("GRN value includes charges entered on the GRN itself (freight, packing, round-off), so it can differ from the sum of the line values.");
+            return list;
+        }
+
+        // Confirmed GRNs of the year, one row each: GRN value, the rejected and
+        // rework value taken off at QC (3.14) and what was accepted — the
+        // Purchases card's Received / Accepted at QC and the QC First-Pass card.
+        private async Task<DrillList> DrillGrns(DbConnection con, int subscID, DateTime from, DateTime to, string filter, string title)
+        {
+            var where = filter switch
+            {
+                "inspected" => " AND m.GRNType IN ('Q', 'C') AND ISNULL(m.QCverifyBy, '') <> 'QC not required'",
+                "passed" => " AND m.GRNType IN ('Q', 'C') AND ISNULL(m.QCverifyBy, '') <> 'QC not required' AND ISNULL(nc.NCLines, 0) = 0",
+                _ => ""
+            };
+            var rows = await Rows(con, @"
+                SELECT m.DocSeries AS docSeries, m.DocNo AS docNo, CONVERT(char(10), m.DocDate, 23) AS docDate,
+                       m.TargetType AS targetType, po.DocSeries AS poSeries, po.DocNo AS poNo,
+                       m.VendorName AS supplier, ISNULL(m.RefNo, '') AS billNo,
+                       ISNULL(m.NetValue, 0) * " + Rate + @" AS grnValue,
+                       CASE WHEN m.GRNType IN ('Q', 'C') THEN ISNULL(q.LossValue, 0) * " + Rate + @" ELSE 0 END AS qcLoss,
+                       ISNULL(nc.NCLines, 0) AS ncLines,
+                       CASE WHEN m.GRNType = 'C' THEN 'NC Closed'
+                            WHEN m.GRNType = 'Q' AND nc.NCLines > 0 THEN 'NC Pending'
+                            WHEN m.GRNType = 'Q' AND ISNULL(m.QCverifyBy, '') = 'QC not required' THEN 'QC Not Required'
+                            WHEN m.GRNType = 'Q' THEN 'Inspected'
+                            ELSE 'Pending QC' END AS qc
+                FROM dbo.GRNMst m
+                LEFT JOIN dbo.POMst po ON m.TargetType = 'PO' AND po.MTransNo = m.TargetTransNo
+                OUTER APPLY (
+                    SELECT SUM((ISNULL(d.RejQty, 0) + ISNULL(d.RewQty, 0)) * " + LineUnitValue + @") AS LossValue
+                    FROM dbo.GRNDtl d
+                    WHERE d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                ) q
+                OUTER APPLY (SELECT COUNT(*) AS NCLines FROM dbo.GRNNCDtl n
+                              WHERE n.MTransNo = m.MTransNo AND n.DeleteStatus = 'N') nc
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.LockStatus = 'Y'
+                  AND m.DocDate BETWEEN @From AND @To" + where + @"
+                ORDER BY m.DocDate, m.DocNo", DrillParams(subscID, from, to, to));
+
+            var grns = rows.Select(r => (object)new
+            {
+                grnNo = Ref(Str(r, "docSeries"), Int(r, "docNo")),
+                docDate = Str(r, "docDate"),
+                poNo = Int(r, "poNo") > 0 ? Ref(Str(r, "poSeries"), Int(r, "poNo"))
+                     : (Str(r, "targetType") == "" ? "Direct" : Str(r, "targetType")),
+                supplier = Str(r, "supplier"),
+                billNo = Str(r, "billNo"),
+                qc = Str(r, "qc"),
+                ncLines = Int(r, "ncLines"),
+                grnValue = Round(Dec(r, "grnValue")),
+                qcLoss = Round(Dec(r, "qcLoss")),
+                accepted = Round(Dec(r, "grnValue") - Dec(r, "qcLoss"))
+            }).ToList();
+
+            return DrillList.Of(title, DrillList.Period(from, to) + " · confirmed GRNs",
+                    new[]
+                    {
+                        new DrillColumn("grnNo", "GRN No"),
+                        new DrillColumn("docDate", "GRN Date", "date"),
+                        new DrillColumn("poNo", "PO No"),
+                        new DrillColumn("supplier", "Supplier"),
+                        new DrillColumn("billNo", "Bill No"),
+                        new DrillColumn("qc", "QC", "status"),
+                        new DrillColumn("ncLines", "NC Lines", "int", true),
+                        new DrillColumn("grnValue", "GRN Value", "money", true),
+                        new DrillColumn("qcLoss", "Rejected + Rework", "money", true),
+                        new DrillColumn("accepted", "Accepted Value", "money", true)
+                    }, grns)
+                .With("GRNs", grns.Count)
+                .With("GRN value", Round(rows.Sum(r => Dec(r, "grnValue"))), "money")
+                .With("Accepted value", Round(rows.Sum(r => Dec(r, "grnValue") - Dec(r, "qcLoss"))), "money")
+                .Link("../PurchaseReports/GRNReport.html", "GRN Report");
+        }
+
+        // Approved POs (current revision) dated from..to — order value is
+        // NetValue in INR, as the monthly trend and the Daily view count it.
+        private async Task<DrillList> DrillPos(DbConnection con, int subscID, DateTime from, DateTime to, string title)
+        {
+            var rows = await Rows(con, @"
+                SELECT m.DocSeries AS docSeries, m.DocNo AS docNo, m.DocAmdNo AS docAmdNo,
+                       CONVERT(char(10), m.DocDate, 23) AS docDate,
+                       m.VendorName AS supplier,
+                       prx.DocSeries AS prSeries, prx.DocNo AS prNo,
+                       CONVERT(char(10), COALESCE(m.DueDate,
+                           (SELECT MIN(d.DeleveryDate) FROM dbo.PODtl d
+                             WHERE d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N')), 23) AS deliveryDate,
+                       (SELECT COUNT(*) FROM dbo.PODtl d WHERE d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N') AS lines,
+                       ISNULL(NULLIF(RTRIM(m.TxnCurrency), ''), 'INR') AS currency,
+                       ISNULL(m.NetValue, 0) AS currencyValue,
+                       ISNULL(m.NetValue, 0) * " + Rate + @" AS netValue,
+                       CASE WHEN ISNULL(RTRIM(m.DocStatus), '') = 'Y' THEN 'Closed' ELSE 'Open' END AS status
+                FROM dbo.POMst m" + PoPr + @"
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N'
+                  AND m.LockStatus = 'Y'
+                  AND m.DocDate BETWEEN @From AND @To
+                ORDER BY m.DocDate, m.DocNo", DrillParams(subscID, from, to, to));
+
+            var pos = rows.Select(r => (object)new
+            {
+                poNo = RefAmd(Str(r, "docSeries"), Int(r, "docNo"), Int(r, "docAmdNo")),
+                docDate = Str(r, "docDate"),
+                supplier = Str(r, "supplier"),
+                prNo = Int(r, "prNo") > 0 ? Ref(Str(r, "prSeries"), Int(r, "prNo")) : "Manual",
+                deliveryDate = Str(r, "deliveryDate"),
+                lines = Int(r, "lines"),
+                currency = Str(r, "currency"),
+                currencyValue = Round(Dec(r, "currencyValue")),
+                netValue = Round(Dec(r, "netValue")),
+                status = Str(r, "status")
+            }).ToList();
+
+            return DrillList.Of(title, DrillList.Period(from, to) + " · approved purchase orders",
+                    new[]
+                    {
+                        new DrillColumn("poNo", "PO No"),
+                        new DrillColumn("docDate", "PO Date", "date"),
+                        new DrillColumn("supplier", "Supplier"),
+                        new DrillColumn("prNo", "PR No"),
+                        new DrillColumn("deliveryDate", "Delivery", "date"),
+                        new DrillColumn("lines", "Lines", "int", true),
+                        new DrillColumn("currency", "Currency"),
+                        new DrillColumn("currencyValue", "Value (PO Currency)", "num"),
+                        new DrillColumn("netValue", "Value (INR)", "money", true),
+                        new DrillColumn("status", "Status", "status")
+                    }, pos)
+                .With("POs", pos.Count)
+                .With("Order value", Round(rows.Sum(r => Dec(r, "netValue"))), "money")
+                .Link("../PurchaseReports/PurchaseOrderReport.html", "Purchase Order Report");
+        }
+
+        // Every approved, open PO line with quantity still to receive (3.23,
+        // the Open PO Value / Pending Material rule). status narrows it to the
+        // overdue or due-this-week lines; supplier to one supplier's lines.
+        private async Task<DrillList> DrillOpenPoLines(DbConnection con, int subscID, DateTime asOf, string status, string supplier)
+        {
+            var rows = await Rows(con, @"
+                SELECT m.DocSeries AS docSeries, m.DocNo AS docNo, m.DocAmdNo AS docAmdNo,
+                       CONVERT(char(10), m.DocDate, 23) AS poDate,
+                       m.VendorName AS supplier,
+                       COALESCE(NULLIF(d.PartDescription, ''), d.PartCode, '') AS part,
+                       ISNULL(d.Grade, '') AS grade,
+                       ISNULL(d.Qty, 0) AS orderedQty,
+                       ISNULL(g.Qty, 0) AS receivedQty,
+                       ISNULL(d.Qty, 0) - ISNULL(g.Qty, 0) AS pendingQty,
+                       ISNULL(d.Unit, '') AS uom,
+                       CASE WHEN ISNULL(d.Qty, 0) > 0 THEN ISNULL(d.TotalValue, 0) / d.Qty ELSE 0 END
+                         * (ISNULL(d.Qty, 0) - ISNULL(g.Qty, 0)) * " + Rate + @" AS value,
+                       CONVERT(char(10), ISNULL(d.DeleveryDate, m.DueDate), 23) AS dueDate
+                FROM dbo.POMst m
+                JOIN dbo.PODtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                OUTER APPLY (" + ReceivedQty + @") g
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N'
+                  AND m.LockStatus = 'Y' AND ISNULL(RTRIM(m.DocStatus), '') <> 'Y'
+                  AND m.DocDate <= @AsOf
+                  AND ISNULL(d.Qty, 0) - ISNULL(g.Qty, 0) > 0", DrillParams(subscID, asOf, asOf, asOf));
+
+            var lines = rows.Select(r =>
+            {
+                var due = Str(r, "dueDate");
+                var hasDue = DateTime.TryParseExact(due, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dueDt);
+                return new
+                {
+                    poNo = RefAmd(Str(r, "docSeries"), Int(r, "docNo"), Int(r, "docAmdNo")),
+                    poDate = Str(r, "poDate"),
+                    supplier = Str(r, "supplier"),
+                    part = Str(r, "part"),
+                    grade = Str(r, "grade") == "-" ? "" : Str(r, "grade"),
+                    orderedQty = Dec(r, "orderedQty"),
+                    receivedQty = Dec(r, "receivedQty"),
+                    pendingQty = Dec(r, "pendingQty"),
+                    uom = Str(r, "uom"),
+                    value = Round(Dec(r, "value")),
+                    dueDate = due,
+                    daysLate = hasDue && dueDt < asOf ? (asOf - dueDt).Days : 0,
+                    status = !hasDue ? "No Date" : dueDt < asOf ? "Overdue" : dueDt <= asOf.AddDays(6) ? "Due This Week" : "On Time"
+                };
+            })
+            .Where(l => status == "" || l.status == status)
+            .Where(l => supplier == "" || string.Equals(l.supplier, supplier, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(l => l.dueDate == "" ? 1 : 0).ThenBy(l => l.dueDate).ThenByDescending(l => l.value)
+            .ToList();
+
+            var title = status == "Overdue" ? "Overdue PO Lines"
+                      : status == "Due This Week" ? "PO Lines Due This Week"
+                      : "Material Still to Receive";
+            if (supplier != "") title += " — " + supplier;
+
+            return DrillList.Of(title, "As of " + DrillList.Dmy(asOf) + " · approved, open PO lines with quantity still to receive",
+                    new[]
+                    {
+                        new DrillColumn("poNo", "PO No"),
+                        new DrillColumn("poDate", "PO Date", "date"),
+                        new DrillColumn("supplier", "Supplier"),
+                        new DrillColumn("part", "Material"),
+                        new DrillColumn("grade", "Grade"),
+                        new DrillColumn("orderedQty", "Ordered", "qty", true),
+                        new DrillColumn("receivedQty", "Received", "qty", true),
+                        new DrillColumn("pendingQty", "Pending", "qty", true),
+                        new DrillColumn("uom", "UOM"),
+                        new DrillColumn("value", "Value to Receive", "money", true),
+                        new DrillColumn("dueDate", "Due Date", "date"),
+                        new DrillColumn("daysLate", "Days Late", "int"),
+                        new DrillColumn("status", "Status", "status")
+                    }, lines.Cast<object>())
+                .With("PO lines", lines.Count)
+                .With("POs", lines.Select(l => l.poNo).Distinct().Count())
+                .With("Value to receive", Round(lines.Sum(l => l.value)), "money")
+                .Link("../PurchaseReports/PurchaseStatusReport.html", "Purchase Status Report");
+        }
+
+        // Purchase requisitions. open / approval: any date, the Pending
+        // actions rules (3.3a); fy*: raised this year, the pipeline counts (3.3).
+        private async Task<DrillList> DrillPrs(DbConnection con, int subscID, DateTime from, DateTime to, string filter, string title)
+        {
+            const string Ordered = @"EXISTS (
+                            SELECT 1 FROM dbo.POMst om
+                              LEFT JOIN dbo.RFQPriceMst qq ON om.TargetType = 'PQ' AND qq.MTransNo = om.TargetTransNo
+                              LEFT JOIN dbo.RFQMst      rr ON rr.MTransNo = qq.TargetTransNo
+                             WHERE om.SubscID = m.SubscID AND om.DeleteStatus = 'N' AND om.DocAmdStatus = 'N'
+                               AND ((om.TargetType = 'PR' AND om.TargetTransNo = m.MTransNo)
+                                 OR (om.TargetType = 'PQ' AND rr.PRTransNo = m.MTransNo)))";
+            var where = filter switch
+            {
+                "open" => @" AND ISNULL(RTRIM(m.DocStatus), '') <> 'Y'
+                             AND EXISTS (SELECT 1 FROM dbo.VW_PurReqItemsForPO v
+                                          WHERE v.PRTransNo = m.MTransNo AND v.BalanceQty > 0)",
+                "approval" => " AND ISNULL(m.LockStatus, 'N') <> 'Y' AND ISNULL(RTRIM(m.DocStatus), '') <> 'Y'",
+                "fy" => " AND m.DocDate BETWEEN @From AND @To",
+                "fy-approved" => " AND m.DocDate BETWEEN @From AND @To AND m.LockStatus = 'Y'",
+                "fy-ordered" => " AND m.DocDate BETWEEN @From AND @To AND " + Ordered,
+                _ => " AND 1 = 0"
+            };
+            var rows = await Rows(con, @"
+                SELECT m.DocSeries AS docSeries, m.DocNo AS docNo, m.DocAmdNo AS docAmdNo,
+                       CONVERT(char(10), m.DocDate, 23) AS docDate,
+                       ISNULL(NULLIF(RTRIM(m.ReqDept), ''), 'Not specified') AS dept,
+                       ISNULL(m.Project, '') AS project,
+                       CONVERT(char(10), m.DueDate, 23) AS dueDate,
+                       (SELECT COUNT(*) FROM dbo.VW_PurReqItemsForPO v
+                         WHERE v.PRTransNo = m.MTransNo AND v.BalanceQty > 0) AS openLines,
+                       CASE WHEN ISNULL(RTRIM(m.DocStatus), '') = 'Y' THEN 'Closed'
+                            WHEN m.LockStatus = 'Y' THEN 'Approved'
+                            ELSE 'Awaiting Approval' END AS status,
+                       CASE WHEN " + Ordered + @" THEN 'Yes' ELSE 'No' END AS ordered
+                FROM dbo.PurReqMst m
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N'" + where + @"
+                ORDER BY m.DocDate, m.DocNo", DrillParams(subscID, from, to, to));
+
+            var prs = rows.Select(r => (object)new
+            {
+                prNo = RefAmd(Str(r, "docSeries"), Int(r, "docNo"), Int(r, "docAmdNo")),
+                docDate = Str(r, "docDate"),
+                dept = Str(r, "dept"),
+                project = Str(r, "project"),
+                dueDate = Str(r, "dueDate"),
+                openLines = Int(r, "openLines"),
+                status = Str(r, "status"),
+                ordered = Str(r, "ordered")
+            }).ToList();
+
+            var subtitle = filter.StartsWith("fy", StringComparison.Ordinal)
+                ? DrillList.Period(from, to) + " · requisitions dated this year"
+                : "Any date · " + (filter == "open" ? "not closed, with a line still to order" : "not yet approved");
+            return DrillList.Of(title, subtitle,
+                    new[]
+                    {
+                        new DrillColumn("prNo", "PR No"),
+                        new DrillColumn("docDate", "PR Date", "date"),
+                        new DrillColumn("dept", "Department"),
+                        new DrillColumn("project", "Project"),
+                        new DrillColumn("dueDate", "Due Date", "date"),
+                        new DrillColumn("openLines", "Lines to Order", "int", true),
+                        new DrillColumn("ordered", "PO Raised"),
+                        new DrillColumn("status", "Status", "status")
+                    }, prs)
+                .With("Requisitions", prs.Count)
+                .Link("../PurchaseReports/RequisitionStatusReport.html", "Requisition Status Report");
         }
 
         // ============================================================

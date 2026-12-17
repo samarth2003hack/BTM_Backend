@@ -111,6 +111,12 @@ namespace EMSAPI.Controllers
                 // so it is stored blank rather than refusing the order.
                 dto.GSTIN ??= string.Empty;
 
+                // Approval only happens on the approval page (SP_OAApproval, which
+                // refuses an executive); a save may only keep a draft or submit it.
+                dto.LockStatus = string.IsNullOrWhiteSpace(dto.LockStatus) ? "N" : dto.LockStatus.Trim().ToUpperInvariant();
+                if (dto.LockStatus != "N" && dto.LockStatus != "S")
+                    return BadRequestResult("A save can only keep a draft or submit it; approval is done on the approval page.");
+
                 dto.SystemIP  = ClientIp;
                 if (dto.Status == "Insert") dto.CreatedOn = DateTime.Now;
                 if (dto.Status == "Update")
@@ -168,20 +174,11 @@ namespace EMSAPI.Controllers
             if (action != "Lock" && action != "Unlock")
                 return BadRequestResult("Action must be 'Lock' or 'Unlock'.");
 
-            try
-            {
-                var result = await db.CallOAMstSP(new SP_OAMst
-                {
-                    MTransNo   = id,
-                    ModifiedBy = userNo,
-                    ModifiedOn = DateTime.Now,
-                    SubscID    = subscID,
-                    Status     = action
-                });
-                if (result.ID == 0) return ConflictResult(result.Message);
-                return OkResult(new { ID = result.ID }, result.Message);
-            }
-            catch (Exception ex) { return ErrorResult(ex); }
+            // Locking here would approve without the approval rules (no
+            // executive, submitted only), and an approved document is changed
+            // by amending it, never by unlocking it.
+            await Task.CompletedTask;
+            return BadRequestResult("Approve or reject on the OA Approval page; amend an approved one to change it.");
         }
 
         // Approve a draft / submitted / rejected order acceptance → LockStatus 'Y'.
@@ -512,7 +509,9 @@ namespace EMSAPI.Controllers
 
         /// <summary>
         /// Quotations an order can be accepted against: the current revision
-        /// (DocAmdStatus 'N') of every live quotation, newest first.
+        /// (DocAmdStatus 'N') of every live, APPROVED quotation that no live
+        /// OA has been raised from yet (any revision of the same number),
+        /// newest first. SP_OAMst enforces the same rule (SQL 92).
         /// </summary>
         [HttpGet("Source/QtnList/{subscID}")]
         public async Task<IActionResult> SourceQtnList(
@@ -527,7 +526,16 @@ namespace EMSAPI.Controllers
                     .AsNoTracking()
                     .Where(x => x.SubscID      == subscID &&
                                 x.DeleteStatus == "N"     &&
-                                x.DocAmdStatus == "N");
+                                x.DocAmdStatus == "N"     &&
+                                x.LockStatus   == "Y");
+
+                var ordered = db.OAMst.AsNoTracking()
+                    .Where(o => o.SubscID == subscID && o.DeleteStatus == "N" && o.TargetTransNo != null)
+                    .Join(db.QtnMst.AsNoTracking(), o => o.TargetTransNo, q => (int?)q.MTransNo,
+                          (o, q) => new { q.DocSeries, q.DocYear, q.DocNo });
+                query = query.Where(x => !ordered.Any(k => k.DocSeries == x.DocSeries &&
+                                                           k.DocYear   == x.DocYear   &&
+                                                           k.DocNo     == x.DocNo));
 
                 if (vendorNo.HasValue && vendorNo > 0)
                     query = query.Where(x => x.VendorNo == vendorNo);

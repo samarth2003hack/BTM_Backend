@@ -38,7 +38,7 @@ namespace EMSAPI.Controllers
                 return BadRequestResult("Invalid input parameters.");
 
             if (dto.ExcessPct is < 0 or > 100)
-                return BadRequestResult("Extra allowed % must be between 0 and 100.");
+                return BadRequestResult("Extra / Short Allowed % must be between 0 and 100.");
 
             // SQL 85: Quality Inspection Required (Y / N); absent keeps the stored value.
             var qc = string.IsNullOrWhiteSpace(dto.QCRequired) ? null : dto.QCRequired.Trim().ToUpperInvariant();
@@ -107,8 +107,11 @@ namespace EMSAPI.Controllers
                 if (!string.IsNullOrWhiteSpace(category))
                     query = query.Where(x => x.Category == category);
 
-                if (!string.IsNullOrWhiteSpace(partType))
-                    query = query.Where(x => x.PartType == partType);
+                var partTypes = SplitPartTypes(partType);
+                if (partTypes.Length == 1)
+                    query = query.Where(x => x.PartType == partTypes[0]);
+                else if (partTypes.Length > 1)
+                    query = query.Where(x => partTypes.Contains(x.PartType!));
 
                 var data = await query
                     .OrderBy(x => x.PartCode)
@@ -226,7 +229,8 @@ namespace EMSAPI.Controllers
 
         /// <summary>
         /// Part picker. sPart / pPart / mPart narrow it to the parts a sales,
-        /// purchase or production screen may use.
+        /// purchase or production screen may use; PartType (one type or a comma
+        /// list) narrows it to the part types the field allows.
         /// </summary>
         [HttpGet("GetDropdown/{subscID}")]
         public async Task<IActionResult> GetDropdown(
@@ -254,8 +258,11 @@ namespace EMSAPI.Controllers
                     _ => query
                 };
 
-                if (!string.IsNullOrWhiteSpace(PartType))
-                    query = query.Where(x => x.PartType == PartType);
+                var partTypes = SplitPartTypes(PartType);
+                if (partTypes.Length == 1)
+                    query = query.Where(x => x.PartType == partTypes[0]);
+                else if (partTypes.Length > 1)
+                    query = query.Where(x => partTypes.Contains(x.PartType!));
 
                 if (!string.IsNullOrWhiteSpace(search))
                     query = query.Where(x => x.PartCode!.Contains(search) || x.PartName!.Contains(search));
@@ -288,6 +295,17 @@ namespace EMSAPI.Controllers
                 return ErrorResult(ex);
             }
         }
+
+        /// <summary>
+        /// PartType filter value: one type, or several separated by commas
+        /// (e.g. "RAW MATERIAL,CONSUMABLE,BOUGHTOUT"). Blank means every type.
+        /// </summary>
+        private static string[] SplitPartTypes(string? value) =>
+            (value ?? "")
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(t => t.ToUpperInvariant())
+                .Distinct()
+                .ToArray();
 
         [HttpDelete("DeleteData/{id}")]
         public async Task<IActionResult> DeleteData(

@@ -86,6 +86,7 @@ namespace EMSAPI.Controllers
                         join p in db.PartMaster.AsNoTracking() on g.PartNo equals p.MTransNo
                         where g.SubscID == subscID && g.DeleteStatus == "N" && g.LockStatus == "Y" &&
                               p.SubscID == subscID && p.DeleteStatus == "N" && p.LockStatus == "Y" &&
+                              p.PartType == "COMPONENT" &&
                               p.PartCode != null && g.Grade != null
                         orderby p.PartCode, g.Grade
                         select new { p.PartCode, p.PartName, g.Grade, p.PrimaryUnit, p.TaxP })
@@ -629,6 +630,13 @@ namespace EMSAPI.Controllers
                 else if (part.LockStatus != "Y")
                 {
                     p.Error(S, r.RowNo, "Part Code", $"Part '{partCode}' is inactive in Part Master.");
+                    part = null;
+                }
+                else if (!string.Equals((part.PartType ?? "").Trim(), "COMPONENT", StringComparison.OrdinalIgnoreCase))
+                {
+                    // An order line sells a finished part; the OA page offers COMPONENT parts only.
+                    var type = string.IsNullOrWhiteSpace(part.PartType) ? "no part type" : part.PartType!.Trim();
+                    p.Error(S, r.RowNo, "Part Code", $"Part '{partCode}' is {type}; only COMPONENT parts can go on an order.");
                     part = null;
                 }
 

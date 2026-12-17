@@ -50,6 +50,12 @@ namespace EMSAPI.Controllers
             if (dto.Status == "Insert" && dto.DocAmdNo > 0 && (dto.DocNo == null || dto.DocNo <= 0))
                 return BadRequestResult("An amendment needs the Doc No it revises.");
 
+            // Approval only happens on the approval page (SP_QtnApproval, which
+            // refuses an executive); a save may only keep a draft or submit it.
+            dto.LockStatus = string.IsNullOrWhiteSpace(dto.LockStatus) ? "N" : dto.LockStatus.Trim().ToUpperInvariant();
+            if (dto.LockStatus != "N" && dto.LockStatus != "S")
+                return BadRequestResult("A save can only keep a draft or submit it; approval is done on the approval page.");
+
             // GSTIN is NOT NULL on QtnMst but an unregistered / export customer
             // has none, so a blank one is stored as ''.
             dto.GSTIN ??= "";
@@ -107,20 +113,11 @@ namespace EMSAPI.Controllers
             if (action != "Lock" && action != "Unlock")
                 return BadRequestResult("Action must be 'Lock' or 'Unlock'.");
 
-            try
-            {
-                var result = await db.CallQtnMstSP(new SP_QtnMst
-                {
-                    MTransNo   = id,
-                    ModifiedBy = userNo,
-                    ModifiedOn = DateTime.Now,
-                    SubscID    = subscID,
-                    Status     = action
-                });
-                if (result.ID == 0) return ConflictResult(result.Message);
-                return OkResult(new { ID = result.ID }, result.Message);
-            }
-            catch (Exception ex) { return ErrorResult(ex); }
+            // Locking here would approve without the approval rules (no
+            // executive, submitted only), and an approved document is changed
+            // by amending it, never by unlocking it.
+            await Task.CompletedTask;
+            return BadRequestResult("Approve or reject on the Quotation Approval page; amend an approved one to change it.");
         }
 
         // Approve a draft / submitted / rejected quotation → LockStatus 'Y'.

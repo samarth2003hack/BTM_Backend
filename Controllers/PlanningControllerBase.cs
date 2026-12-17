@@ -30,6 +30,7 @@ namespace EMSAPI.Controllers
     ///   open POs     VW_POPendingGRN.BalanceQty by part + grade
     /// Pending to forge = OA qty − MAX(dispatched, forged − rejected): every
     /// piece dispatched was made, and every good forged piece is made.
+    /// SQL 90: 0 once that reaches OA qty × (1 − the part's Extra / Short Allowed %).
     /// </summary>
     public abstract class PlanningControllerBase : JobCardControllerBase
     {
@@ -103,6 +104,10 @@ namespace EMSAPI.Controllers
             public int OAYear, OANo, OAID, TransSlNo, PartNo; public string DocSeries = "", Label = "", OADate = "", Customer = "",
                 PoNo = "", PoDate = "", DeliveryDate = "", CommittedDate = "", Priority = "Normal", Grade = "";
             public bool CustomerMaterial; public double Qty, Rate, Dispatched;
+            /// <summary>SQL 90: OA qty − the part's Extra / Short Allowed % — the line is complete here.</summary>
+            public double MinQty;
+            /// <summary>SQL 90: extra pieces a plan may carry above the order qty (Max − OA qty).</summary>
+            public double ExtraQty;
             /// <summary>SQL 88: returned pieces lost for good (scrap + failed rework) — to forge again.</summary>
             public double Lost;
             public string PlanDate => string.IsNullOrEmpty(CommittedDate) ? DeliveryDate : CommittedDate;
@@ -275,9 +280,11 @@ namespace EMSAPI.Controllers
                        -- as the sales reports do; otherwise plan, forge-by and pending reports show it blank.
                        CONVERT(char(10), COALESCE(d.DeliveryDate, m.DueDate), 23) AS deliveryDate, CONVERT(char(10), d.CommittedDate, 23) AS committedDate,
                        ISNULL(d.Priority, 'Normal') AS priority, ISNULL(d.CustomerMaterial, 'N') AS customerMaterial,
-                       ISNULL(b.Qty, 0) - ISNULL(rt.Qty, 0) AS dispatched, ISNULL(rt.Lost, 0) AS lost
+                       ISNULL(b.Qty, 0) - ISNULL(rt.Qty, 0) AS dispatched, ISNULL(rt.Lost, 0) AS lost,
+                       ISNULL(px.ExcessPct, 0) AS excessPct
                   FROM dbo.OAMst m
                   JOIN dbo.OADtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                  LEFT JOIN dbo.PartMaster px ON px.MTransNo = d.PartNo
                   LEFT JOIN billed b ON b.DocSeries = m.DocSeries AND b.DocYear = m.DocYear AND b.DocNo = m.DocNo AND b.SlNo = CAST(d.SlNo AS INT)
                   LEFT JOIN returned rt ON rt.DocSeries = m.DocSeries AND rt.DocYear = m.DocYear AND rt.DocNo = m.DocNo AND rt.SlNo = CAST(d.SlNo AS INT)
                  WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N' AND ISNULL(m.LockStatus, '') <> 'R'", Int("@SubscID", subscID)))
@@ -290,6 +297,8 @@ namespace EMSAPI.Controllers
                     DeliveryDate = S(r, "deliveryDate"), CommittedDate = S(r, "committedDate"), Priority = S(r, "priority"),
                     CustomerMaterial = S(r, "customerMaterial") == "Y", Dispatched = Math.Max(0, Dbl(r, "dispatched")), Lost = Dbl(r, "lost"),
                 };
+                o.MinQty = OaQtyTolerance.Min(o.Qty, Dbl(r, "excessPct"));
+                o.ExtraQty = Math.Max(0, Math.Round((double)OaQtyTolerance.Max((decimal)o.Qty, (decimal)Dbl(r, "excessPct")) - o.Qty, 3));
                 o.Label = OALabel(o.OAYear, o.OANo);
                 d.OALines[o.Key] = o;
             }
@@ -645,8 +654,13 @@ namespace EMSAPI.Controllers
             Math.Max(0, data.JobCards.Where(j => j.OAYear == o.OAYear && j.OANo == o.OANo && j.OAID == o.OAID)
                          .Sum(j => Math.Max(0, j.Forged - j.Rejected)) - o.Lost);
 
-        protected static double PendingOf(PlanningData data, OALineRow o) =>
-            Math.Max(0, o.Qty - Math.Max(o.Dispatched, GoodForged(data, o)));
+        // SQL 90: a line dispatched or forged up to its Min (OA qty − Extra / Short %)
+        // is complete; otherwise the plan works to the order qty, not the allowance.
+        protected static double PendingOf(PlanningData data, OALineRow o)
+        {
+            var done = Math.Max(o.Dispatched, GoodForged(data, o));
+            return done >= o.MinQty ? 0 : Math.Max(0, o.Qty - done);
+        }
 
         protected static bool IsLivePlan(PlanHead p) =>
             p.PlanStatus != "Closed" && string.CompareOrdinal(LastOfMonth(p.PlanMonth), Today) >= 0;

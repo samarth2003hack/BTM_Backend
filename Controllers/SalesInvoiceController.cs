@@ -108,8 +108,9 @@ namespace EMSAPI.Controllers
                 var lines = await db.OADtl
                     .AsNoTracking()
                     .Where(d => ids.Contains(d.MTransNo) && d.DeleteStatus == "N")
-                    .Select(d => new { d.MTransNo, d.SlNo, d.Qty })
+                    .Select(d => new { d.MTransNo, d.SlNo, d.Qty, d.PartNo })
                     .ToListAsync();
+                var pct = await OaQtyTolerance.PctByPartAsync(db, lines.Select(l => l.PartNo));
 
                 var billed = (await BilledAgainstOa(subscID).ToListAsync())
                     .GroupBy(b => OaKey(b.OADocSeries, b.OADocYear, b.OADocNo, b.OASlNo))
@@ -126,7 +127,8 @@ namespace EMSAPI.Controllers
                             .Sum(l =>
                             {
                                 billed.TryGetValue(OaKey(h.DocSeries, h.DocYear, h.DocNo, l.SlNo), out var done);
-                                return Math.Max(0, l.Qty - done);
+                                // SQL 90: a line billed up to its Min (OA qty − Extra / Short %) is complete.
+                                return OaQtyTolerance.Pending(l.Qty, pct.GetValueOrDefault(l.PartNo), done);
                             });
                         return new
                         {
@@ -210,9 +212,11 @@ namespace EMSAPI.Controllers
                     .Where(b => b.OADocSeries == series && b.OADocYear == oa.DocYear && b.OADocNo == oa.DocNo)
                     .ToListAsync();
                 var returned = await ReturnedAgainstOa(subscID);   // SQL 88
+                var pct = await OaQtyTolerance.PctByPartAsync(db, lines.Select(l => l.PartNo));
 
                 var data = lines.Select(l =>
                 {
+                    var pc = pct.GetValueOrDefault(l.PartNo);
                     returned.TryGetValue(OaKey(series, oa.DocYear, oa.DocNo, l.SlNo), out var back);
                     var others = Math.Max(0m, billed
                         .Where(b => b.OASlNo == l.SlNo && b.MTransNo != mTransNo)
@@ -234,7 +238,13 @@ namespace EMSAPI.Controllers
                             : 0m,
                         l.GSTP,
                         BilledQty = others,
-                        BalQty = Math.Max(0, l.Qty - others),
+                        // SQL 90: BalQty = what may still be billed (up to OA qty + Extra / Short %);
+                        // PendingQty = order qty still to bill while the line is open (below Min).
+                        ExcessPct  = pc,
+                        AllowedQty = OaQtyTolerance.Max(l.Qty, pc),
+                        MinQty     = OaQtyTolerance.Min(l.Qty, pc),
+                        PendingQty = OaQtyTolerance.Pending(l.Qty, pc, others),
+                        BalQty     = OaQtyTolerance.Cap(l.Qty, pc, others),
                         InvData = own == null ? null : new { own.TransSlNo, own.Qty, own.ItemRemarks }
                     };
                 }).ToList();

@@ -46,7 +46,10 @@ builder.Services.AddCors(options =>
             policy
                 .AllowAnyOrigin()
                 .AllowAnyMethod()
-                .AllowAnyHeader();
+                .AllowAnyHeader()
+                // Lets a page on another address read the download's file name
+                // (Backup > Download sends "<name>.bak.zip" in this header).
+                .WithExposedHeaders("Content-Disposition");
         });
 });
 
