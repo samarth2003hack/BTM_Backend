@@ -184,15 +184,18 @@ namespace EMSAPI.Controllers
                     ln AS (
                         SELECT m.DocDate, m.SubscID, m.DocSeries, m.DocYear, m.DocNo, d.SlNo,
                                ISNULL(d.Qty, 0) AS Qty,
+                               -- SQL 90: invoiced up to OA qty − Extra / Short Allowed % = complete.
+                               dbo.FN_QtyAllowMin(ISNULL(d.Qty, 0), ISNULL(px.ExcessPct, 0)) AS MinQty,
                                CASE WHEN ISNULL(d.Qty, 0) > 0 THEN ISNULL(d.TotalValue, 0) / d.Qty ELSE 0 END * " + Rate + @" AS UnitValue
                         FROM dbo.OAMst m
                         JOIN dbo.OADtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                        LEFT JOIN dbo.PartMaster px ON px.MTransNo = d.PartNo
                         WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N'
                           AND m.LockStatus = 'Y' AND ISNULL(m.DocStatus, 'N') <> 'Y'
                           AND m.DocDate <= @AsOf
                     )
                     SELECT me.E AS monthEnd,
-                           SUM(CASE WHEN ln.Qty - ISNULL(inv.Qty, 0) > 0
+                           SUM(CASE WHEN ln.Qty - ISNULL(inv.Qty, 0) > 0 AND ISNULL(inv.Qty, 0) < ln.MinQty
                                     THEN (ln.Qty - ISNULL(inv.Qty, 0)) * ln.UnitValue ELSE 0 END) AS val
                     FROM me
                     JOIN ln ON ln.DocDate <= me.E
@@ -519,10 +522,13 @@ namespace EMSAPI.Controllers
                            CONVERT(char(10), d.CommittedDate, 23) AS date
                     FROM dbo.OAMst m
                     JOIN dbo.OADtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                    LEFT JOIN dbo.PartMaster px ON px.MTransNo = d.PartNo
                     OUTER APPLY (" + InvoicedQty + @") inv
                     WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N'
                       AND m.LockStatus = 'Y' AND ISNULL(m.DocStatus, 'N') <> 'Y'
                       AND ISNULL(d.Qty, 0) - ISNULL(inv.Qty, 0) > 0
+                      -- SQL 90: invoiced up to OA qty − Extra / Short Allowed % = complete.
+                      AND ISNULL(inv.Qty, 0) < dbo.FN_QtyAllowMin(ISNULL(d.Qty, 0), ISNULL(px.ExcessPct, 0))
                       AND d.CommittedDate BETWEEN @FromDate AND @WindowEnd", P());
                 foreach (var r in oaLines)
                     dated.Add(new
@@ -629,11 +635,14 @@ namespace EMSAPI.Controllers
                            CONVERT(char(10), COALESCE(d.CommittedDate, d.DeliveryDate, m.DueDate), 23) AS dueDate
                     FROM dbo.OAMst m
                     JOIN dbo.OADtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                    LEFT JOIN dbo.PartMaster px ON px.MTransNo = d.PartNo
                     OUTER APPLY (" + InvoicedQty + @") inv
                     WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N'
                       AND m.LockStatus = 'Y' AND ISNULL(m.DocStatus, 'N') <> 'Y'
                       AND m.DocDate <= @AsOf
-                      AND ISNULL(d.Qty, 0) - ISNULL(inv.Qty, 0) > 0", PD());
+                      AND ISNULL(d.Qty, 0) - ISNULL(inv.Qty, 0) > 0
+                      -- SQL 90: invoiced up to OA qty − Extra / Short Allowed % = complete.
+                      AND ISNULL(inv.Qty, 0) < dbo.FN_QtyAllowMin(ISNULL(d.Qty, 0), ISNULL(px.ExcessPct, 0))", PD());
 
                 var pendingLines = pendRows.Select(r =>
                 {
@@ -810,6 +819,428 @@ namespace EMSAPI.Controllers
 
                 return data;
             }
+        }
+
+        // ============================================================
+        // DRILL-DOWN — the records behind one figure on the page.
+        //
+        //     GET api/SalesDashboard/GetDrill/{subscID}?metric=…&asOfDate=YYYY-MM-DD&key=…
+        //
+        // Each metric uses the rules of the figure it opens (the queries in
+        // BuildDashboard above), so the list adds up to that figure. Read live,
+        // not from the dashboard cache.
+        //
+        //   inv-today / inv-yesterday / inv-month / inv-fy   sales invoices (Daily view, Sales card)
+        //   inv-net-fy                                       invoices less credit notes (Net after returns)
+        //   oa-today / oa-yesterday / oa-month / oa-fy       approved OAs booked (orders booked, order intake)
+        //   oa-pending / oa-pending-overdue / oa-pending-week  OA lines still to invoice; key = customer
+        //   qtn-open / qtn-open-planned / qtn-open-due       open quotations and their follow-up state
+        //   qtn-fy / qtn-fy-approved / qtn-fy-converted      quotations raised this year (Quote → Order)
+        // ============================================================
+        [HttpGet("GetDrill/{subscID}")]
+        public async Task<IActionResult> GetDrill(int subscID, [FromQuery] string? metric,
+            [FromQuery] DateTime? asOfDate = null, [FromQuery] string? key = null)
+        {
+            if (subscID <= 0)
+                return BadRequestResult("Invalid Subscription.");
+
+            var asOf = (asOfDate ?? DateTime.Today).Date;
+            var fyStart = new DateTime(asOf.Month >= 4 ? asOf.Year : asOf.Year - 1, 4, 1);
+            var monthStart = new DateTime(asOf.Year, asOf.Month, 1);
+            var yesterday = asOf.AddDays(-1);
+            var fy = $"FY {fyStart.Year}-{(fyStart.Year + 1) % 100:00}";
+            key = (key ?? "").Trim();
+
+            try
+            {
+                var con = db.Database.GetDbConnection();
+                if (con.State != ConnectionState.Open)
+                    await con.OpenAsync();
+
+                DrillList? list = (metric ?? "").Trim().ToLowerInvariant() switch
+                {
+                    "inv-today" => await DrillInvoices(con, subscID, asOf, asOf, false, "Sales Invoiced Today"),
+                    "inv-yesterday" => await DrillInvoices(con, subscID, yesterday, yesterday, false, "Yesterday's Sales"),
+                    "inv-month" => await DrillInvoices(con, subscID, monthStart, asOf, false, "Sales This Month"),
+                    "inv-fy" => await DrillInvoices(con, subscID, fyStart, asOf, false, "Sales Invoices — " + fy),
+                    "inv-net-fy" => await DrillInvoices(con, subscID, fyStart, asOf, true, "Sales Net of Returns — " + fy),
+                    "oa-today" => await DrillOrders(con, subscID, asOf, asOf, "Orders Booked Today"),
+                    "oa-yesterday" => await DrillOrders(con, subscID, yesterday, yesterday, "Orders Booked Yesterday"),
+                    "oa-month" => await DrillOrders(con, subscID, monthStart, asOf, "Orders Booked This Month"),
+                    "oa-fy" => await DrillOrders(con, subscID, fyStart, asOf, "Order Intake — " + fy),
+                    "oa-pending" => await DrillPendingLines(con, subscID, asOf, "", key),
+                    "oa-pending-overdue" => await DrillPendingLines(con, subscID, asOf, "Overdue", key),
+                    "oa-pending-week" => await DrillPendingLines(con, subscID, asOf, "Due This Week", key),
+                    "qtn-open" => await DrillOpenQuotations(con, subscID, asOf, "", "Open Quotations"),
+                    "qtn-open-planned" => await DrillOpenQuotations(con, subscID, asOf, "planned", "Open Quotations with a Follow-Up Planned"),
+                    "qtn-open-due" => await DrillOpenQuotations(con, subscID, asOf, "due", "Open Quotations Due for Follow-Up"),
+                    "qtn-fy" => await DrillQuotations(con, subscID, fyStart, asOf, "", "Quotations — " + fy),
+                    "qtn-fy-approved" => await DrillQuotations(con, subscID, fyStart, asOf, "approved", "Quotations Approved — " + fy),
+                    "qtn-fy-converted" => await DrillQuotations(con, subscID, fyStart, asOf, "converted", "Quotations Converted to Orders — " + fy),
+                    _ => null
+                };
+                if (list == null)
+                    return BadRequestResult("This figure has no list behind it: " + metric);
+                return OkResult(list, "Data found.");
+            }
+            catch (Exception ex)
+            {
+                return ErrorResult(ex);
+            }
+        }
+
+        private static SqlParameter[] DrillParams(int subscID, DateTime from, DateTime to, DateTime asOf) => new[]
+        {
+            new SqlParameter("@SubscID", SqlDbType.Int) { Value = subscID },
+            new SqlParameter("@From", SqlDbType.Date) { Value = from },
+            new SqlParameter("@To", SqlDbType.Date) { Value = to },
+            new SqlParameter("@AsOf", SqlDbType.Date) { Value = asOf }
+        };
+
+        /// <summary>The page's document reference: "&lt;series&gt; - 00012 / 0" (docRefText).</summary>
+        private static string DocRef(string series, int docNo, int? amdNo)
+        {
+            var no = docNo.ToString(CultureInfo.InvariantCulture).PadLeft(5, '0') +
+                     (amdNo.HasValue ? " / " + amdNo.Value.ToString(CultureInfo.InvariantCulture) : "");
+            return series == "" ? no : series + " - " + no;
+        }
+
+        // Sales invoices dated from..to (STxnMst — the monthly trend and Daily
+        // view rule). withReturns adds this period's credit notes as negative
+        // rows, so the list totals the "Net after returns" figure.
+        private async Task<DrillList> DrillInvoices(DbConnection con, int subscID, DateTime from, DateTime to, bool withReturns, string title)
+        {
+            var rows = await Rows(con, @"
+                SELECT 'Invoice' AS kind, m.DocSeries AS docSeries, m.DocNo AS docNo,
+                       CONVERT(char(10), m.DocDate, 23) AS docDate,
+                       m.VendorName AS customer, ISNULL(m.InvType, '') AS invType,
+                       ISNULL(m.RefNo, '') AS refNo, ISNULL(m.SalesRep, '') AS salesRep,
+                       ISNULL(m.TaxableValue, 0) * " + Rate + @" AS taxable,
+                       (ISNULL(m.CGSTAmt, 0) + ISNULL(m.SGSTAmt, 0) + ISNULL(m.IGSTAmt, 0)) * " + Rate + @" AS gst,
+                       ISNULL(m.NetValue, 0) * " + Rate + @" AS netValue
+                FROM dbo.STxnMst m
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N'
+                  AND m.DocDate BETWEEN @From AND @To" + (withReturns ? @"
+                UNION ALL
+                SELECT 'Credit Note', m.DocSeries, m.DocNo, CONVERT(char(10), m.DocDate, 23),
+                       m.VendorName, 'Sales Return', ISNULL(m.RefNo, ''), '',
+                       -ISNULL(m.TaxableValue, 0) * " + Rate + @",
+                       -(ISNULL(m.CGSTAmt, 0) + ISNULL(m.SGSTAmt, 0) + ISNULL(m.IGSTAmt, 0)) * " + Rate + @",
+                       -ISNULL(m.NetValue, 0) * " + Rate + @"
+                FROM dbo.SalesReturnMst m
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N'
+                  AND m.DocDate BETWEEN @From AND @To" : "") + @"
+                ORDER BY docDate, docNo", DrillParams(subscID, from, to, to));
+
+            var docs = rows.Select(r => (object)new
+            {
+                docNo = DocRef(Str(r, "docSeries"), Int(r, "docNo"), null),
+                docDate = Str(r, "docDate"),
+                kind = Str(r, "kind"),
+                customer = Str(r, "customer"),
+                invType = Str(r, "invType"),
+                refNo = Str(r, "refNo"),
+                salesRep = Str(r, "salesRep"),
+                taxable = Round(Dec(r, "taxable")),
+                gst = Round(Dec(r, "gst")),
+                netValue = Round(Dec(r, "netValue"))
+            }).ToList();
+
+            var columns = new List<DrillColumn>
+            {
+                new("docNo", withReturns ? "Document No" : "Invoice No"),
+                new("docDate", "Date", "date")
+            };
+            if (withReturns) columns.Add(new DrillColumn("kind", "Document", "status"));
+            columns.AddRange(new[]
+            {
+                new DrillColumn("customer", "Customer"),
+                new DrillColumn("invType", "Type"),
+                new DrillColumn("refNo", "Ref No"),
+                new DrillColumn("salesRep", "Sales Exec"),
+                new DrillColumn("taxable", "Taxable", "money", true),
+                new DrillColumn("gst", "GST", "money", true),
+                new DrillColumn("netValue", "Invoice Value", "money", true)
+            });
+
+            var list = DrillList.Of(title, DrillList.Period(from, to) + (withReturns ? " · invoices less credit notes" : " · sales invoices"),
+                    columns, docs)
+                .With("Invoices", rows.Count(r => Str(r, "kind") == "Invoice"));
+            if (withReturns)
+                list.With("Credit notes", rows.Count(r => Str(r, "kind") != "Invoice"));
+            return list
+                .With(withReturns ? "Net sales" : "Sales", Round(rows.Sum(r => Dec(r, "netValue"))), "money")
+                .Link("../SalesReports/SalesReport.html", "Sales Report");
+        }
+
+        // Approved OAs (current revision) dated from..to — order intake and
+        // the Daily view's orders booked (3.2 / 3.16).
+        private async Task<DrillList> DrillOrders(DbConnection con, int subscID, DateTime from, DateTime to, string title)
+        {
+            var rows = await Rows(con, @"
+                SELECT m.DocSeries AS docSeries, m.DocNo AS docNo, m.DocAmdNo AS docAmdNo,
+                       CONVERT(char(10), m.DocDate, 23) AS docDate,
+                       m.VendorName AS customer, ISNULL(m.SalesExec, '') AS salesExec,
+                       (SELECT COUNT(*) FROM dbo.OADtl d WHERE d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N') AS lines,
+                       ISNULL(m.NetValue, 0) * " + Rate + @" AS value
+                FROM dbo.OAMst m
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N'
+                  AND m.LockStatus = 'Y'
+                  AND m.DocDate BETWEEN @From AND @To
+                ORDER BY m.DocDate, m.DocNo", DrillParams(subscID, from, to, to));
+
+            var orders = rows.Select(r => (object)new
+            {
+                oaNo = DocRef(Str(r, "docSeries"), Int(r, "docNo"), Int(r, "docAmdNo")),
+                docDate = Str(r, "docDate"),
+                customer = Str(r, "customer"),
+                salesExec = Str(r, "salesExec"),
+                lines = Int(r, "lines"),
+                value = Round(Dec(r, "value"))
+            }).ToList();
+
+            return DrillList.Of(title, DrillList.Period(from, to) + " · approved order acceptances by OA date",
+                    new[]
+                    {
+                        new DrillColumn("oaNo", "Series - OA No / Amd No"),
+                        new DrillColumn("docDate", "OA Date", "date"),
+                        new DrillColumn("customer", "Customer"),
+                        new DrillColumn("salesExec", "Sales Exec"),
+                        new DrillColumn("lines", "Lines", "int", true),
+                        new DrillColumn("value", "Order Value", "money", true)
+                    }, orders)
+                .With("Orders", orders.Count)
+                .With("Order value", Round(rows.Sum(r => Dec(r, "value"))), "money")
+                .Link("../SalesReports/OrderAcceptanceReport.html", "Order Acceptance Report");
+        }
+
+        // Approved, not short-closed OA lines with quantity still to invoice
+        // (3.17, the order book rule). status narrows it to the overdue or
+        // due-this-week lines; customer to one customer's lines.
+        private async Task<DrillList> DrillPendingLines(DbConnection con, int subscID, DateTime asOf, string status, string customer)
+        {
+            var rows = await Rows(con, @"
+                SELECT m.DocSeries AS docSeries, m.DocNo AS docNo, m.DocAmdNo AS docAmdNo,
+                       CONVERT(char(10), m.DocDate, 23) AS oaDate,
+                       m.VendorName AS customer,
+                       ISNULL(d.PartDescription, '') AS part,
+                       ISNULL(d.Unit, '') AS unit,
+                       ISNULL(d.Qty, 0) AS orderQty,
+                       ISNULL(inv.Qty, 0) AS invoicedQty,
+                       ISNULL(d.Qty, 0) - ISNULL(inv.Qty, 0) AS pendingQty,
+                       CASE WHEN ISNULL(d.Qty, 0) > 0 THEN ISNULL(d.TotalValue, 0) / d.Qty ELSE 0 END
+                         * (ISNULL(d.Qty, 0) - ISNULL(inv.Qty, 0)) * " + Rate + @" AS value,
+                       CONVERT(char(10), COALESCE(d.CommittedDate, d.DeliveryDate, m.DueDate), 23) AS dueDate
+                FROM dbo.OAMst m
+                JOIN dbo.OADtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                LEFT JOIN dbo.PartMaster px ON px.MTransNo = d.PartNo
+                OUTER APPLY (" + InvoicedQty + @") inv
+                WHERE m.SubscID = @SubscID AND m.DeleteStatus = 'N' AND m.DocAmdStatus = 'N'
+                  AND m.LockStatus = 'Y' AND ISNULL(m.DocStatus, 'N') <> 'Y'
+                  AND m.DocDate <= @AsOf
+                  AND ISNULL(d.Qty, 0) - ISNULL(inv.Qty, 0) > 0
+                  -- SQL 90: invoiced up to OA qty − Extra / Short Allowed % = complete.
+                  AND ISNULL(inv.Qty, 0) < dbo.FN_QtyAllowMin(ISNULL(d.Qty, 0), ISNULL(px.ExcessPct, 0))", DrillParams(subscID, asOf, asOf, asOf));
+
+            var lines = rows.Select(r =>
+            {
+                var due = Str(r, "dueDate");
+                var hasDue = DateTime.TryParseExact(due, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dueDt);
+                return new
+                {
+                    oaNo = DocRef(Str(r, "docSeries"), Int(r, "docNo"), Int(r, "docAmdNo")),
+                    oaDate = Str(r, "oaDate"),
+                    customer = Str(r, "customer"),
+                    part = Str(r, "part"),
+                    orderQty = Dec(r, "orderQty"),
+                    invoicedQty = Dec(r, "invoicedQty"),
+                    pendingQty = Dec(r, "pendingQty"),
+                    unit = Str(r, "unit"),
+                    value = Round(Dec(r, "value")),
+                    dueDate = due,
+                    daysLate = hasDue && dueDt < asOf ? (asOf - dueDt).Days : 0,
+                    status = !hasDue ? "No Date" : dueDt < asOf ? "Overdue" : dueDt <= asOf.AddDays(6) ? "Due This Week" : "On Time"
+                };
+            })
+            .Where(l => status == "" || l.status == status)
+            .Where(l => customer == "" || string.Equals(l.customer, customer, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(l => l.dueDate == "" ? 1 : 0).ThenBy(l => l.dueDate).ThenByDescending(l => l.value)
+            .ToList();
+
+            var title = status == "Overdue" ? "Overdue Order Lines"
+                      : status == "Due This Week" ? "Order Lines Due This Week"
+                      : "Pending Orders — Still to Invoice";
+            if (customer != "") title += " — " + customer;
+
+            return DrillList.Of(title, "As of " + DrillList.Dmy(asOf) + " · approved order lines with quantity still to invoice",
+                    new[]
+                    {
+                        new DrillColumn("oaNo", "Series - OA No / Amd No"),
+                        new DrillColumn("oaDate", "OA Date", "date"),
+                        new DrillColumn("customer", "Customer"),
+                        new DrillColumn("part", "Part"),
+                        new DrillColumn("orderQty", "Order Qty", "qty", true),
+                        new DrillColumn("invoicedQty", "Invoiced", "qty", true),
+                        new DrillColumn("pendingQty", "Pending", "qty", true),
+                        new DrillColumn("unit", "Unit"),
+                        new DrillColumn("value", "Value to Invoice", "money", true),
+                        new DrillColumn("dueDate", "Due Date", "date"),
+                        new DrillColumn("daysLate", "Days Late", "int"),
+                        new DrillColumn("status", "Status", "status")
+                    }, lines.Cast<object>())
+                .With("Order lines", lines.Count)
+                .With("OAs", lines.Select(l => l.oaNo).Distinct().Count())
+                .With("Value to invoice", Round(lines.Sum(l => l.value)), "money")
+                .Link("../SalesReports/PendingOrderReport.html", "Pending Order Report");
+        }
+
+        // Open quotations (any date) with their follow-up state — the same
+        // rule as the Follow-Up screen and the Open Quotations card (3.5).
+        // planned = a next date is set (overdue, due today or scheduled);
+        // due = overdue or due today.
+        private async Task<DrillList> DrillOpenQuotations(DbConnection con, int subscID, DateTime asOf, string filter, string title)
+        {
+            var rows = await Rows(con, @"
+                SELECT c.DocSeries AS docSeries, c.DocNo AS docNo, c.DocAmdNo AS docAmdNo,
+                       CONVERT(char(10), c.DocDate, 23) AS docDate,
+                       c.VendorName AS customer, ISNULL(c.RefProject, '') AS project, ISNULL(c.SalesExec, '') AS salesExec,
+                       ISNULL(c.NetValue, 0) * ISNULL(NULLIF(c.CurrencyRate, 0), 1) AS netValue,
+                       DATEDIFF(day, c.DocDate, @AsOf) AS ageDays,
+                       CONVERT(char(10), c.TargetDate, 23) AS validityDate,
+                       ISNULL(s.FUCount, 0) AS fuCount,
+                       CONVERT(char(10), n.NextVisitDate, 23) AS nextFollowUp,
+                       CASE
+                           WHEN ISNULL(s.FUCount, 0) = 0 THEN 'Not Started'
+                           WHEN n.NextVisitDate IS NULL  THEN 'No Next Date'
+                           WHEN n.NextVisitDate < @AsOf  THEN 'Overdue'
+                           WHEN n.NextVisitDate = @AsOf  THEN 'Due Today'
+                           ELSE 'Scheduled'
+                       END AS status
+                FROM dbo.QtnMst c
+                OUTER APPLY (
+                    SELECT COUNT(*) AS FUCount
+                      FROM dbo.QtnFollowUp f
+                      JOIN dbo.QtnMst r ON r.MTransNo = f.MTransNo
+                     WHERE f.DeleteStatus = 'N' AND " + SameDocument + @"
+                ) s
+                OUTER APPLY (
+                    SELECT TOP (1) f.NextVisitDate
+                      FROM dbo.QtnFollowUp f
+                      JOIN dbo.QtnMst r ON r.MTransNo = f.MTransNo
+                     WHERE f.DeleteStatus = 'N' AND " + SameDocument + @"
+                     ORDER BY f.FollowupDate DESC, f.TransSlNo DESC
+                ) n
+                WHERE c.SubscID      = @SubscID
+                  AND c.DeleteStatus = 'N'
+                  AND c.DocAmdStatus = 'N'
+                  AND c.DocStatus    = 'N'
+                  AND c.DocDate     <= @AsOf
+                  AND NOT EXISTS (
+                        SELECT 1
+                          FROM dbo.OAMst o
+                          JOIN dbo.QtnMst r ON r.MTransNo = o.TargetTransNo
+                         WHERE o.SubscID = c.SubscID AND o.DeleteStatus = 'N' AND " + SameDocument + @")
+                ORDER BY c.DocDate, c.DocNo", DrillParams(subscID, asOf, asOf, asOf));
+
+            var keep = filter switch
+            {
+                "planned" => new[] { "Overdue", "Due Today", "Scheduled" },
+                "due" => new[] { "Overdue", "Due Today" },
+                _ => Array.Empty<string>()
+            };
+            var qtns = rows
+                .Where(r => keep.Length == 0 || keep.Contains(Str(r, "status")))
+                .Select(r => new
+                {
+                    qtnNo = DocRef(Str(r, "docSeries"), Int(r, "docNo"), Int(r, "docAmdNo")),
+                    docDate = Str(r, "docDate"),
+                    customer = Str(r, "customer"),
+                    project = Str(r, "project"),
+                    salesExec = Str(r, "salesExec"),
+                    netValue = Round(Dec(r, "netValue")),
+                    ageDays = Int(r, "ageDays"),
+                    validityDate = Str(r, "validityDate"),
+                    fuCount = Int(r, "fuCount"),
+                    nextFollowUp = Str(r, "nextFollowUp"),
+                    status = Str(r, "status")
+                }).ToList();
+
+            return DrillList.Of(title, "As of " + DrillList.Dmy(asOf) + " · quotations with no order yet, awaiting the customer's decision",
+                    new[]
+                    {
+                        new DrillColumn("qtnNo", "Series - QTN No / Amd No"),
+                        new DrillColumn("docDate", "QTN Date", "date"),
+                        new DrillColumn("customer", "Customer"),
+                        new DrillColumn("project", "Project"),
+                        new DrillColumn("salesExec", "Sales Exec"),
+                        new DrillColumn("netValue", "Net Value", "money", true),
+                        new DrillColumn("ageDays", "Age (days)", "int"),
+                        new DrillColumn("validityDate", "Valid Till", "date"),
+                        new DrillColumn("fuCount", "Follow-Ups", "int", true),
+                        new DrillColumn("nextFollowUp", "Next Follow-Up", "date"),
+                        new DrillColumn("status", "Follow-Up Status", "status")
+                    }, qtns.Cast<object>())
+                .With("Quotations", qtns.Count)
+                .With("Value", Round(qtns.Sum(q => q.netValue)), "money")
+                .Link("FollowUp.html", "Follow-Up screen");
+        }
+
+        // Quotations raised this year (current revision) — the Quote → Order
+        // card. converted = an approved OA exists against any revision of the
+        // quotation (the conversion rule in BuildDashboard).
+        private async Task<DrillList> DrillQuotations(DbConnection con, int subscID, DateTime from, DateTime to, string filter, string title)
+        {
+            const string Converted = @"EXISTS (SELECT 1 FROM dbo.OAMst o JOIN dbo.QtnMst r ON r.MTransNo = o.TargetTransNo
+                                       WHERE o.SubscID = c.SubscID AND o.DeleteStatus = 'N' AND o.DocAmdStatus = 'N'
+                                         AND o.LockStatus = 'Y'
+                                         AND r.SubscID = c.SubscID AND r.DocSeries = c.DocSeries
+                                         AND r.DocYear = c.DocYear AND r.DocNo = c.DocNo)";
+            var where = filter switch
+            {
+                "approved" => " AND c.LockStatus = 'Y'",
+                "converted" => " AND " + Converted,
+                _ => ""
+            };
+            var rows = await Rows(con, @"
+                SELECT c.DocSeries AS docSeries, c.DocNo AS docNo, c.DocAmdNo AS docAmdNo,
+                       CONVERT(char(10), c.DocDate, 23) AS docDate,
+                       c.VendorName AS customer, ISNULL(c.RefProject, '') AS project, ISNULL(c.SalesExec, '') AS salesExec,
+                       ISNULL(c.NetValue, 0) * ISNULL(NULLIF(c.CurrencyRate, 0), 1) AS netValue,
+                       CASE c.LockStatus WHEN 'Y' THEN 'Approved' WHEN 'S' THEN 'Pending Approval'
+                                         WHEN 'R' THEN 'Rejected' ELSE 'Draft' END AS status,
+                       CASE WHEN " + Converted + @" THEN 'Yes' ELSE 'No' END AS ordered
+                FROM dbo.QtnMst c
+                WHERE c.SubscID = @SubscID AND c.DeleteStatus = 'N' AND c.DocAmdStatus = 'N'
+                  AND c.DocDate BETWEEN @From AND @To" + where + @"
+                ORDER BY c.DocDate, c.DocNo", DrillParams(subscID, from, to, to));
+
+            var qtns = rows.Select(r => (object)new
+            {
+                qtnNo = DocRef(Str(r, "docSeries"), Int(r, "docNo"), Int(r, "docAmdNo")),
+                docDate = Str(r, "docDate"),
+                customer = Str(r, "customer"),
+                project = Str(r, "project"),
+                salesExec = Str(r, "salesExec"),
+                netValue = Round(Dec(r, "netValue")),
+                status = Str(r, "status"),
+                ordered = Str(r, "ordered")
+            }).ToList();
+
+            return DrillList.Of(title, DrillList.Period(from, to) + " · quotations dated this year",
+                    new[]
+                    {
+                        new DrillColumn("qtnNo", "Series - QTN No / Amd No"),
+                        new DrillColumn("docDate", "QTN Date", "date"),
+                        new DrillColumn("customer", "Customer"),
+                        new DrillColumn("project", "Project"),
+                        new DrillColumn("salesExec", "Sales Exec"),
+                        new DrillColumn("netValue", "Net Value", "money", true),
+                        new DrillColumn("status", "Status", "status"),
+                        new DrillColumn("ordered", "Order Received")
+                    }, qtns)
+                .With("Quotations", qtns.Count)
+                .With("Value", Round(rows.Sum(r => Dec(r, "netValue"))), "money")
+                .Link("../SalesReports/QuotationReport.html", "Quotation Report");
         }
 
         // ============================================================

@@ -39,6 +39,11 @@ namespace EMSAPI.Controllers
             if (dto.Status == "Update" && dto.MTransNo <= 0)
                 return BadRequestResult("Invalid Enquiry.");
 
+            // An enquiry is approved only with the Approve button (LockUnlock,
+            // non-executive). A save never changes the approval: a new one is a
+            // draft, and an edit keeps what is stored (SP_EnqMst: ISNULL).
+            dto.LockStatus = dto.Status == "Insert" ? "N" : null;
+
             try
             {
                 // CreatedOn is NOT NULL on all three Enq tables and the procedures
@@ -144,6 +149,15 @@ namespace EMSAPI.Controllers
 
             try
             {
+                var userType = await db.UserMaster.AsNoTracking()
+                    .Where(u => u.MTransNo == userNo)
+                    .Select(u => u.UserType)
+                    .FirstOrDefaultAsync();
+                if (string.Equals((userType ?? "").Trim(), "EXECUTIVE", StringComparison.OrdinalIgnoreCase))
+                    return ConflictResult(action == "Lock"
+                        ? "An executive cannot approve an enquiry."
+                        : "An executive cannot unlock an enquiry.");
+
                 var result = await db.CallEnqMstSP(new SP_EnqMst
                 {
                     MTransNo   = id,
@@ -263,6 +277,17 @@ namespace EMSAPI.Controllers
         // DTL — ENQUIRY ITEM LINES
         // ============================================================
 
+        private const string EnqApprovedMessage =
+            "This enquiry is approved, so its lines cannot be changed.";
+
+        // An approved enquiry is read-only (SP_EnqMst refuses the header, SQL 92);
+        // its lines follow the header.
+        private Task<bool> EnqApproved(int mTransNo, int subscID) =>
+            db.EnqMst.AsNoTracking().AnyAsync(x => x.MTransNo == mTransNo &&
+                                                   x.SubscID == subscID &&
+                                                   x.DeleteStatus == "N" &&
+                                                   x.LockStatus == "Y");
+
         [HttpPost("Dtl/SaveData")]
         public async Task<IActionResult> DtlSaveData([FromBody] SP_EnqDtl dto)
         {
@@ -286,6 +311,8 @@ namespace EMSAPI.Controllers
 
             try
             {
+                if (await EnqApproved(dto.MTransNo, dto.SubscID.Value))
+                    return ConflictResult(EnqApprovedMessage);
                 if (dto.Status == "Insert") dto.CreatedOn = DateTime.Now;
                 else { dto.ModifiedBy ??= dto.CreatedBy; dto.ModifiedOn = DateTime.Now; }
                 dto.SystemIP = ClientIp;
@@ -309,6 +336,8 @@ namespace EMSAPI.Controllers
 
             try
             {
+                if (await EnqApproved(mTransNo, subscID))
+                    return ConflictResult(EnqApprovedMessage);
                 var result = await db.CallEnqDtlSP(new SP_EnqDtl
                 {
                     TransSlNo    = transSlNo,
@@ -337,6 +366,8 @@ namespace EMSAPI.Controllers
 
             try
             {
+                if (await EnqApproved(mTransNo, subscID))
+                    return ConflictResult(EnqApprovedMessage);
                 var result = await db.CallEnqDtlSP(new SP_EnqDtl
                 {
                     MTransNo     = mTransNo,

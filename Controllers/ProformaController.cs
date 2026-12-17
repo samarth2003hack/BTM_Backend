@@ -821,16 +821,19 @@ namespace EMSAPI.Controllers
                 var ordered = await db.OADtl
                     .AsNoTracking()
                     .Where(x => oaIds.Contains(x.MTransNo) && x.DeleteStatus == "N")
-                    .Select(x => new { x.MTransNo, x.TransSlNo, x.Qty })
+                    .Select(x => new { x.MTransNo, x.TransSlNo, x.Qty, x.PartNo })
                     .ToListAsync();
 
                 var billed = await BilledByLinkAsync(ordered.Select(x => x.TransSlNo).ToList(), subscID, null);
+                var pct = await OaQtyTolerance.PctByPartAsync(db, ordered.Select(x => x.PartNo));
 
+                // SQL 90: a line billed up to its Min (OA qty − Extra / Short %) is complete.
                 var balance = ordered
                     .GroupBy(x => x.MTransNo)
                     .ToDictionary(
                         g => g.Key,
-                        g => g.Sum(l => Math.Max(0, l.Qty - billed.GetValueOrDefault(l.TransSlNo))));
+                        g => g.Sum(l => OaQtyTolerance.Pending(l.Qty, pct.GetValueOrDefault(l.PartNo),
+                                                               billed.GetValueOrDefault(l.TransSlNo))));
 
                 var data = oas
                     .Select(x => new
@@ -892,10 +895,13 @@ namespace EMSAPI.Controllers
                     .Where(x => partIds.Contains(x.MTransNo))
                     .Select(x => new { x.MTransNo, x.HSNCode })
                     .ToDictionaryAsync(x => x.MTransNo, x => x.HSNCode);
+                var pct = await OaQtyTolerance.PctByPartAsync(db, partIds);
 
                 var data = lines.Select(x =>
                 {
                     var mine = own.FirstOrDefault(o => o.LinkNo == x.TransSlNo);
+                    var done = billed.GetValueOrDefault(x.TransSlNo);
+                    var pc   = pct.GetValueOrDefault(x.PartNo);
                     return new
                     {
                         x.TransSlNo,
@@ -909,7 +915,14 @@ namespace EMSAPI.Controllers
                         x.CustPartNo,
                         HSNCode = hsn.GetValueOrDefault(x.PartNo),
                         x.Qty,
-                        BalQty = Math.Max(0, x.Qty - billed.GetValueOrDefault(x.TransSlNo)),
+                        // SQL 90: BalQty = what may still be billed (up to OA qty + Extra / Short %);
+                        // PendingQty = order qty still to bill while the line is open (below Min).
+                        BilledQty  = done,
+                        ExcessPct  = pc,
+                        AllowedQty = OaQtyTolerance.Max(x.Qty, pc),
+                        MinQty     = OaQtyTolerance.Min(x.Qty, pc),
+                        PendingQty = OaQtyTolerance.Pending(x.Qty, pc, done),
+                        BalQty     = OaQtyTolerance.Cap(x.Qty, pc, done),
                         x.Unit,
                         x.Rate,
                         x.DiscP,

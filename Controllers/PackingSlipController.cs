@@ -16,6 +16,8 @@ namespace EMSAPI.Controllers
     /// PackingSlipDtl row of every non-deleted slip. The Source endpoints
     /// take an optional mTransNo so the slip being edited does not count
     /// against itself.
+    /// SQL 90: a line may be packed up to OA qty × (1 + the part's Extra /
+    /// Short Allowed %) and is complete once packed to OA qty × (1 − %).
     /// </summary>
     [Route("api/[controller]")]
     public class PackingSlipController : EmsControllerBase
@@ -463,11 +465,16 @@ namespace EMSAPI.Controllers
                     .ToListAsync();
 
                 var oaIds = rows.Select(r => r.OAID).Distinct().ToList();
-                var oaQty = await db.OADtl
+                var oaLines = await db.OADtl
                     .AsNoTracking()
                     .Where(l => oaIds.Contains(l.TransSlNo) && l.SubscID == subscID && l.DeleteStatus == "N")
-                    .Select(l => new { l.TransSlNo, l.Qty })
-                    .ToDictionaryAsync(l => l.TransSlNo, l => l.Qty);
+                    .Select(l => new { l.TransSlNo, l.Qty, l.PartNo })
+                    .ToDictionaryAsync(l => l.TransSlNo);
+                var oaQty = oaLines.ToDictionary(l => l.Key, l => l.Value.Qty);
+                // SQL 90: the part's Extra / Short Allowed % lets the line take up to Max.
+                var pct = await OaQtyTolerance.PctByPartAsync(db, oaLines.Values.Select(l => l.PartNo));
+                decimal PctOf(int oaId) =>
+                    oaLines.TryGetValue(oaId, out var l) ? pct.GetValueOrDefault(l.PartNo) : 0m;
                 var packed = await PackedByOaLine(subscID, oaIds, mTransNo);
 
                 var data = rows.Select(x => new
@@ -494,8 +501,12 @@ namespace EMSAPI.Controllers
                     x.ValveSlNo,
                     x.BoxType,
                     OAQty     = oaQty.TryGetValue(x.OAID, out var q) ? q : 0m,
-                    BalQty    = (oaQty.TryGetValue(x.OAID, out var q2) ? q2 : 0m)
-                                - (packed.TryGetValue(x.OAID, out var p) ? p : 0m),
+                    ExcessPct = PctOf(x.OAID),
+                    AllowedQty = OaQtyTolerance.Max(oaQty.GetValueOrDefault(x.OAID), PctOf(x.OAID)),
+                    PackedQty = packed.GetValueOrDefault(x.OAID),
+                    // SQL 90: what other slips leave of Max (OA qty + Extra / Short Allowed %).
+                    BalQty    = OaQtyTolerance.Cap(oaQty.GetValueOrDefault(x.OAID), PctOf(x.OAID),
+                                                   packed.GetValueOrDefault(x.OAID)),
                     x.LockStatus,
                     x.CreatedBy,
                     x.CreatedOn,
@@ -567,15 +578,18 @@ namespace EMSAPI.Controllers
                 var lines = await db.OADtl
                     .AsNoTracking()
                     .Where(l => oaNos.Contains(l.MTransNo) && l.SubscID == subscID && l.DeleteStatus == "N")
-                    .Select(l => new { l.TransSlNo, l.MTransNo, l.Qty })
+                    .Select(l => new { l.TransSlNo, l.MTransNo, l.Qty, l.PartNo })
                     .ToListAsync();
                 var packed = await PackedByOaLine(subscID, lines.Select(l => l.TransSlNo).ToList(), mTransNo);
+                var pct = await OaQtyTolerance.PctByPartAsync(db, lines.Select(l => l.PartNo));
 
+                // SQL 90: a line packed up to its Min (OA qty − Extra / Short %) is complete.
                 var balByOa = lines
                     .GroupBy(l => l.MTransNo)
                     .ToDictionary(
                         g => g.Key,
-                        g => g.Sum(l => Math.Max(0m, l.Qty - (packed.TryGetValue(l.TransSlNo, out var p) ? p : 0m))));
+                        g => g.Sum(l => OaQtyTolerance.Pending(l.Qty, pct.GetValueOrDefault(l.PartNo),
+                                                               packed.GetValueOrDefault(l.TransSlNo))));
 
                 var data = headers
                     .Where(h => balByOa.TryGetValue(h.MTransNo, out var b) && b > 0)
@@ -648,11 +662,13 @@ namespace EMSAPI.Controllers
                     }).ToListAsync();
 
                 var packed = await PackedByOaLine(subscID, lines.Select(l => l.TransSlNo).ToList(), mTransNo);
+                var pct = await OaQtyTolerance.PctByPartAsync(db, lines.Select(l => l.PartNo));
 
                 var data = lines
                     .Select(l =>
                     {
                         var done = packed.TryGetValue(l.TransSlNo, out var p) ? p : 0m;
+                        var pc   = pct.GetValueOrDefault(l.PartNo);
                         return new
                         {
                             OAID       = l.TransSlNo,
@@ -670,10 +686,18 @@ namespace EMSAPI.Controllers
                             l.Unit,
                             OAQty      = l.Qty,
                             PackedQty  = done,
-                            BalQty     = l.Qty - done
+                            // SQL 90: BalQty = what may still be packed (up to OA qty + Extra / Short %);
+                            // PendingQty = order qty still to pack while the line is open (below Min).
+                            ExcessPct  = pc,
+                            AllowedQty = OaQtyTolerance.Max(l.Qty, pc),
+                            MinQty     = OaQtyTolerance.Min(l.Qty, pc),
+                            PendingQty = OaQtyTolerance.Pending(l.Qty, pc, done),
+                            BalQty     = OaQtyTolerance.Cap(l.Qty, pc, done)
                         };
                     })
-                    .Where(l => l.BalQty > 0)
+                    // A new slip offers the open lines; while editing, every line
+                    // that can still take a case (this slip's own cases are not counted).
+                    .Where(l => mTransNo > 0 ? l.BalQty > 0 : l.PendingQty > 0)
                     .ToList();
 
                 return OkResult(data, data.Count > 0 ? "Data found." : "No records found.");

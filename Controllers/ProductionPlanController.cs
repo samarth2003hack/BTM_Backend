@@ -341,6 +341,8 @@ namespace EMSAPI.Controllers
                         oaYear = o.OAYear, oaNo = o.OANo, oaId = o.OAID, oaLabel = o.Label, oaDate = o.OADate, customer = o.Customer,
                         poNo = o.PoNo, poDate = o.PoDate, deliveryDate = o.PlanDate, customerDeliveryDate = o.DeliveryDate,
                         partNo = o.PartNo, grade = o.Grade, pendingQty = pending,
+                        // SQL 90: the plan may carry this much above the order qty (part's Extra / Short Allowed %).
+                        extraQty = o.ExtraQty,
                         plannedElsewhere = held.TryGetValue(o.Key, out var h) ? h.Qty : 0, rate = o.Rate,
                         materialStatus = mat.TryGetValue(o.Key, out var ms) ? ms : "",
                         orderType = o.CustomerMaterial ? "Job Work" : "Regular", priority = o.Priority,

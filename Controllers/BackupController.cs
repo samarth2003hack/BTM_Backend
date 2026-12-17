@@ -96,10 +96,15 @@ namespace EMSAPI.Controllers
 
                 // The database name is an identifier and cannot be a parameter, so
                 // it is quoted with QUOTENAME; the path is passed as a parameter.
+                // Express Edition (EngineEdition 4) cannot compress a backup, so it
+                // gets a plain one; the Download zip still shrinks the file.
                 var cmd = new SqlCommand(
-                    @"DECLARE @sql NVARCHAR(MAX) =
-                          N'BACKUP DATABASE ' + QUOTENAME(@db) +
-                          N' TO DISK = @path WITH INIT, COMPRESSION, STATS = 10';
+                    @"DECLARE @opt NVARCHAR(50) =
+                          CASE WHEN CAST(SERVERPROPERTY('EngineEdition') AS INT) = 4
+                               THEN N'INIT, STATS = 10'
+                               ELSE N'INIT, COMPRESSION, STATS = 10' END;
+                      DECLARE @sql NVARCHAR(MAX) =
+                          N'BACKUP DATABASE ' + QUOTENAME(@db) + N' TO DISK = @path WITH ' + @opt;
                       EXEC sp_executesql @sql, N'@path NVARCHAR(4000)', @path = @path;", con)
                 {
                     CommandTimeout = 1800
