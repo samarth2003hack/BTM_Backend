@@ -366,12 +366,19 @@ namespace EMSAPI.Controllers
             catch (Exception ex) { return ErrorResult(ex); }
         }
 
+        /// <summary>
+        /// Locks or unlocks an invoice. Admin only, with a reason (at least 5
+        /// letters), which is written to the AuditLog. A new invoice is editable
+        /// for 24 hours without this (SQL 95); an unlocked invoice is locked
+        /// again by the next save.
+        /// </summary>
         [HttpPost("Mst/LockUnlock/{id}")]
         public async Task<IActionResult> MstLockUnlock(
             int id,
             [FromQuery] int userNo,
             [FromQuery] int subscID,
-            [FromQuery] string action = "Lock")
+            [FromQuery] string action = "Lock",
+            [FromQuery] string? reason = null)
         {
             if (id <= 0 || userNo <= 0 || subscID <= 0)
                 return BadRequestResult("Invalid input parameters.");
@@ -380,6 +387,26 @@ namespace EMSAPI.Controllers
 
             try
             {
+                var userType = ((await db.UserMaster.AsNoTracking()
+                    .Where(u => u.MTransNo == userNo)
+                    .Select(u => u.UserType)
+                    .FirstOrDefaultAsync()) ?? "").Trim();
+                if (!string.Equals(userType, "ADMIN", StringComparison.OrdinalIgnoreCase))
+                    return ConflictResult($"Only an Admin can {action.ToLowerInvariant()} a sales invoice.");
+                reason = (reason ?? "").Trim();
+                if (reason.Length < 5)
+                    return BadRequestResult("Give a reason (at least 5 letters).");
+
+                var current = await db.STxnMst.AsNoTracking()
+                    .Where(x => x.MTransNo == id && x.SubscID == subscID && x.DeleteStatus == "N")
+                    .Select(x => new { x.LockStatus, x.DocSeries, x.DocNo })
+                    .FirstOrDefaultAsync();
+                if (current == null) return NotFoundResult("Sales invoice not found.");
+                if (action == "Unlock" && current.LockStatus != "Y")
+                    return ConflictResult("This invoice is already unlocked.");
+                if (action == "Lock" && current.LockStatus == "Y")
+                    return ConflictResult("This invoice is already locked.");
+
                 var result = await db.CallSTxnMstSP(new SP_STxnMst
                 {
                     MTransNo   = id,
@@ -389,6 +416,14 @@ namespace EMSAPI.Controllers
                     Status     = action
                 });
                 if (result.ID == 0) return ConflictResult(result.Message);
+
+                var docRef = $"{(current.DocSeries ?? "").Trim()} {current.DocNo}".Trim();
+                var note = $"{action} Sales Invoice {docRef}: {reason}";
+                await db.Database.ExecuteSqlRawAsync(@"
+                    INSERT INTO dbo.AuditLog (TableName, ModuleName, RecordID, ActionType, ChangeCount, Reason, ChangedBy, ChangedOn, SystemIP, SubscID)
+                    VALUES ('STxnMst', 'Sales Invoice', {0}, 'Update', 0, {1}, {2}, SYSDATETIME(), {3}, {4})",
+                    id.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    note.Length > 250 ? note[..250] : note, userNo, ClientIp, subscID);
                 return OkResult(new { ID = result.ID }, result.Message);
             }
             catch (Exception ex) { return ErrorResult(ex); }
@@ -411,6 +446,9 @@ namespace EMSAPI.Controllers
 
             try
             {
+                // A new invoice is editable for 24 hours (SQL 95); after that
+                // a locked one needs an Admin to unlock it.
+                var editCutoff = DateTime.Now.AddHours(-24);
                 var query = db.STxnMst
                     .AsNoTracking()
                     .Where(x => x.SubscID == subscID && x.DeleteStatus == "N");
@@ -471,6 +509,7 @@ namespace EMSAPI.Controllers
                         x.EWBillNo,
                         x.DocStatus,
                         x.LockStatus,
+                        EditLocked = x.LockStatus == "Y" && (x.CreatedOn == null || x.CreatedOn < editCutoff),
                         x.CreatedBy,
                         x.CreatedOn,
                         x.ModifiedBy,
