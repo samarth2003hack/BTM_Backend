@@ -17,7 +17,7 @@ namespace EMSAPI.Controllers
     /// take an optional mTransNo so the slip being edited does not count
     /// against itself.
     /// SQL 90: a line may be packed up to OA qty × (1 + the part's Extra /
-    /// Short Allowed %) and is complete once packed to OA qty × (1 − %).
+    /// Short Allowed %) and stays open until its full OA qty is packed.
     /// </summary>
     [Route("api/[controller]")]
     public class PackingSlipController : EmsControllerBase
@@ -581,14 +581,13 @@ namespace EMSAPI.Controllers
                     .Select(l => new { l.TransSlNo, l.MTransNo, l.Qty, l.PartNo })
                     .ToListAsync();
                 var packed = await PackedByOaLine(subscID, lines.Select(l => l.TransSlNo).ToList(), mTransNo);
-                var pct = await OaQtyTolerance.PctByPartAsync(db, lines.Select(l => l.PartNo));
 
-                // SQL 90: a line packed up to its Min (OA qty − Extra / Short %) is complete.
+                // A line stays open until its full OA qty is packed.
                 var balByOa = lines
                     .GroupBy(l => l.MTransNo)
                     .ToDictionary(
                         g => g.Key,
-                        g => g.Sum(l => OaQtyTolerance.Pending(l.Qty, pct.GetValueOrDefault(l.PartNo),
+                        g => g.Sum(l => OaQtyTolerance.Pending(l.Qty,
                                                                packed.GetValueOrDefault(l.TransSlNo))));
 
                 var data = headers
@@ -687,11 +686,11 @@ namespace EMSAPI.Controllers
                             OAQty      = l.Qty,
                             PackedQty  = done,
                             // SQL 90: BalQty = what may still be packed (up to OA qty + Extra / Short %);
-                            // PendingQty = order qty still to pack while the line is open (below Min).
+                            // PendingQty = order qty still to pack.
                             ExcessPct  = pc,
                             AllowedQty = OaQtyTolerance.Max(l.Qty, pc),
                             MinQty     = OaQtyTolerance.Min(l.Qty, pc),
-                            PendingQty = OaQtyTolerance.Pending(l.Qty, pc, done),
+                            PendingQty = OaQtyTolerance.Pending(l.Qty, done),
                             BalQty     = OaQtyTolerance.Cap(l.Qty, pc, done)
                         };
                     })

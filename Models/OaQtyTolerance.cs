@@ -7,9 +7,12 @@ namespace EMSAPI.Models
     /// above or below its quantity by the part's Part Master "Extra / Short
     /// Allowed (%)" (PartMaster.ExcessPct):
     ///   Max = qty × (1 + % / 100)   packing / proforma / invoice stop here
-    ///   Min = qty × (1 − % / 100)   the line counts as complete here
+    ///   Min = qty × (1 − % / 100)   planning, the OA Status Report and the sales
+    ///                               dashboard count the line as complete here
     /// rounded to 3 decimals — the same rule as dbo.FN_QtyAllowMax / Min and
     /// the job card cap. 0 % = exactly the order quantity.
+    /// Packing / proforma / invoice keep offering a line until its full order
+    /// qty is done (Pending) — the % only raises their upper limit.
     /// </summary>
     public static class OaQtyTolerance
     {
@@ -24,12 +27,12 @@ namespace EMSAPI.Models
             Math.Max(0m, Max(qty, pct) - done);
 
         /// <summary>
-        /// Order qty still pending: qty − done while the line is open (done
-        /// below Min), else 0. Lines with a pending qty are the ones offered
-        /// for a new packing slip / proforma / invoice.
+        /// Order qty still pending: qty − done, never negative. Lines with a
+        /// pending qty are the ones offered for a new packing slip / proforma /
+        /// invoice, so a short-supplied line stays open until its full qty.
         /// </summary>
-        public static decimal Pending(decimal qty, decimal pct, decimal done) =>
-            done >= Min(qty, pct) ? 0m : Math.Max(0m, qty - done);
+        public static decimal Pending(decimal qty, decimal done) =>
+            Math.Max(0m, qty - done);
 
         public static double Min(double qty, double pct) => (double)Min((decimal)qty, (decimal)pct);
 

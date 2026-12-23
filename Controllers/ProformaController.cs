@@ -825,14 +825,13 @@ namespace EMSAPI.Controllers
                     .ToListAsync();
 
                 var billed = await BilledByLinkAsync(ordered.Select(x => x.TransSlNo).ToList(), subscID, null);
-                var pct = await OaQtyTolerance.PctByPartAsync(db, ordered.Select(x => x.PartNo));
 
-                // SQL 90: a line billed up to its Min (OA qty − Extra / Short %) is complete.
+                // A line stays open until its full OA qty is billed.
                 var balance = ordered
                     .GroupBy(x => x.MTransNo)
                     .ToDictionary(
                         g => g.Key,
-                        g => g.Sum(l => OaQtyTolerance.Pending(l.Qty, pct.GetValueOrDefault(l.PartNo),
+                        g => g.Sum(l => OaQtyTolerance.Pending(l.Qty,
                                                                billed.GetValueOrDefault(l.TransSlNo))));
 
                 var data = oas
@@ -916,12 +915,12 @@ namespace EMSAPI.Controllers
                         HSNCode = hsn.GetValueOrDefault(x.PartNo),
                         x.Qty,
                         // SQL 90: BalQty = what may still be billed (up to OA qty + Extra / Short %);
-                        // PendingQty = order qty still to bill while the line is open (below Min).
+                        // PendingQty = order qty still to bill.
                         BilledQty  = done,
                         ExcessPct  = pc,
                         AllowedQty = OaQtyTolerance.Max(x.Qty, pc),
                         MinQty     = OaQtyTolerance.Min(x.Qty, pc),
-                        PendingQty = OaQtyTolerance.Pending(x.Qty, pc, done),
+                        PendingQty = OaQtyTolerance.Pending(x.Qty, done),
                         BalQty     = OaQtyTolerance.Cap(x.Qty, pc, done),
                         x.Unit,
                         x.Rate,
