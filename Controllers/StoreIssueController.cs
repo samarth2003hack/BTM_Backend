@@ -1,3 +1,4 @@
+using System.Data;
 using EMSAPI.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -66,10 +67,15 @@ namespace EMSAPI.Controllers
 
         /// <summary>Writes the bin of an issue / return line (one-row update of the row just saved).</summary>
         protected Task SetLineBin(string table, int transSlNo, string store, string location) =>
+            // Typed SqlParameters: a bare DBNull.Value has no store type mapping
+            // in EF Core ("...properties of type 'DBNull'"), which failed every
+            // save of a line with a blank store / location (e.g. customer bar).
             db.Database.ExecuteSqlRawAsync(
                 "UPDATE dbo." + (table == "StoreReturnsDtl" ? "StoreReturnsDtl" : "StoreIssueDtl") +
-                " SET Store = {0}, Location = {1} WHERE TransSlNo = {2}",
-                (object?)NullIfBlank(store) ?? DBNull.Value, (object?)NullIfBlank(location) ?? DBNull.Value, transSlNo);
+                " SET Store = @Store, Location = @Location WHERE TransSlNo = @TransSlNo",
+                new SqlParameter("@Store", SqlDbType.VarChar, 50) { Value = (object?)NullIfBlank(store) ?? DBNull.Value },
+                new SqlParameter("@Location", SqlDbType.VarChar, 50) { Value = (object?)NullIfBlank(location) ?? DBNull.Value },
+                new SqlParameter("@TransSlNo", SqlDbType.Int) { Value = transSlNo });
 
         private static string? NullIfBlank(string s) => string.IsNullOrWhiteSpace(s) ? null : s;
 
