@@ -68,6 +68,8 @@ namespace EMSAPI.Models
         public int SubscID { get; set; }
         /// <summary>Why a Completed job card's entries are being changed (ADMIN / MANAGER only).</summary>
         public string? EditReason { get; set; }
+        /// <summary>Why a busy machine / die is being used anyway (ADMIN / MANAGER only).</summary>
+        public string? OverrideReason { get; set; }
     }
 
     /// <summary>POST api/JobCardInspection/SaveData — Status 'Insert' | 'Update'.</summary>

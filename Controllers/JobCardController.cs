@@ -251,7 +251,7 @@ namespace EMSAPI.Controllers
     ///
     ///     GetList/{subscID}               every live job card, decorated (also read by
     ///                                     Job Card Status, Inspection and Store Issue)
-    ///     GetMasterData?MTransNo          one job card + its route steps with progress
+    ///     GetMasterData?MTransNo          one job card + route steps with progress + issued heats
     ///     GetMaxNo?DocDate&amp;SubscID        preview of the next JC-&lt;FY&gt;-&lt;no&gt;
     ///     SaveMasterData                  Status 'Insert' | 'Update' (Open job cards only)
     ///     RecDelete?MTransNo&amp;UserNo&amp;mReason  soft delete (Open, nothing issued)
@@ -302,6 +302,18 @@ namespace EMSAPI.Controllers
                 var row = await JobCardRow(MTransNo);
                 if (row == null) return NotFoundResult("Job card not found.");
                 row["steps"] = await Query(StepSelect, Int("@MTransNo", MTransNo));
+                // Heat numbers Store Issue gave this job card (printed on it).
+                row["heats"] = await Query(@"
+                    SELECT  LTRIM(RTRIM(ISNULL(d.HeatNo, '')))  AS heatNo,
+                            CONCAT(LTRIM(RTRIM(m.DocSeries)), '-', m.DocYear, '-',
+                                   m.DocNo) AS issueNo,
+                            SUM(d.Qty)                          AS qty
+                      FROM  dbo.StoreIssueMst m
+                      JOIN  dbo.StoreIssueDtl d ON d.MTransNo = m.MTransNo AND d.DeleteStatus = 'N'
+                     WHERE  m.TargetType = 'Job Card' AND m.TargetTransNo = @MTransNo AND m.DeleteStatus = 'N'
+                     GROUP  BY LTRIM(RTRIM(ISNULL(d.HeatNo, ''))), m.DocSeries, m.DocYear, m.DocNo
+                     ORDER  BY m.DocYear, m.DocNo",
+                    Int("@MTransNo", MTransNo));
                 return OkResult(row);
             }
             catch (Exception ex) { return ErrorResult(ex); }

@@ -28,10 +28,12 @@ namespace EMSAPI.Controllers
     ///   - partial flow: a step's cumulative qty never exceeds the previous step's
     ///     (step 1 is capped by the job card qty);
     ///   - pieces already inspected must stay covered at the inspection step;
-    ///   - recording the first entry of a job card is refused while another job
-    ///     card of the same product is In Progress on the same die (SQL 58: a
-    ///     second die of the product, e.g. on another hammer, may run in
-    ///     parallel; when either job card has no die the same-product rule holds);
+    ///   - job cards of the same product may run together, one operation each per
+    ///     machine: an operation on a machine stays with the job card that
+    ///     started it until that job card processes the operation's full qty.
+    ///     At the forging step the die is held instead (on any hammer). Job cards
+    ///     with two different dies stay independent. Only an ADMIN or a MANAGER
+    ///     may override, with a reason that goes to the AuditLog;
     ///   - an entry's rejected qty is between 0 and its processed qty.
     /// SQL 89 — stage-wise job cards (QCMode 'S', every job card made after SQL 89):
     ///   - after an operation with QA, the next operation can take only what QA
@@ -116,25 +118,6 @@ namespace EMSAPI.Controllers
                 var jobQty = D(jc, "Qty");
                 var stageQC = S(jc, "QCMode") == "S";   // SQL 89
 
-                // ── One job card per die in progress at a time ────────────
-                // Same product AND (either card has no die OR the same die).
-                if (I(jc, "EntryCount") == 0 && entries.Count > 0)
-                {
-                    var blocker = await QueryOne(@"
-                        SELECT TOP (1) j.JobCardNo, ISNULL(j.DieNo, 0) AS DieNo FROM dbo.JobCardMst j
-                          JOIN dbo.VW_JobCardSummary s ON s.JobCardTransNo = j.MTransNo
-                         WHERE j.SubscID = @S AND j.PartNo = @P AND j.MTransNo <> @M
-                           AND j.DeleteStatus = 'N' AND s.JobStatus = 'In Progress'
-                           AND (@D = 0 OR j.DieNo IS NULL OR j.DieNo = @D)
-                         ORDER BY j.MTransNo",
-                        Int("@S", subscID), Int("@P", I(jc, "PartNo")), Int("@M", r.MTransNo), Int("@D", I(jc, "DieNo")));
-                    if (blocker != null)
-                        return ConflictResult(
-                            $"{S(blocker, "JobCardNo")} for {S(jc, "PartCode")} is still In Progress" +
-                            (I(jc, "DieNo") > 0 && I(blocker, "DieNo") > 0 ? " on the same die" : "") +
-                            $". Complete it before starting {jobNo}.");
-                }
-
                 // ── Reference data ────────────────────────────────────────
                 var steps = await Query(@"
                     SELECT v.SlNo, v.OperationNo, v.OperationName, v.IsInspection, v.OKQty, v.InspectedQty
@@ -164,6 +147,15 @@ namespace EMSAPI.Controllers
 
                 // ── Each entry ────────────────────────────────────────────
                 var rows = new List<object>();
+
+                // Operation + machine + die already saved on this job card: it
+                // holds those already, so carrying on is never refused.
+                var held = (await Query(@"
+                    SELECT StepSlNo, MachineNo, ISNULL(DieNo, 0) AS DieNo FROM dbo.JobCardEntry
+                     WHERE MTransNo = @M AND DeleteStatus = 'N'", Int("@M", r.MTransNo)))
+                    .Select(x => (I(x, "StepSlNo"), I(x, "MachineNo"), I(x, "DieNo"))).ToHashSet();
+                var busy = new List<string>();
+
                 for (var i = 0; i < entries.Count; i++)
                 {
                     var e = entries[i];
@@ -205,6 +197,19 @@ namespace EMSAPI.Controllers
                     if (stageQC) e.RejectedQty = 0;   // SQL 89: QA records rejects, not the operator
                     if (e.RejectedQty < 0 || e.RejectedQty > e.Qty)
                         return ConflictResult($"{label}: Rejected Qty must be between 0 and the Process Quantity ({Q(e.Qty)}).");
+
+                    if (!held.Contains((e.StepSlNo, e.MachineNo, e.DieNo)))
+                    {
+                        var holder = await HolderOf(jc, opNo, e.MachineNo, e.DieNo, e.StepSlNo == forgeSlNo);
+                        if (holder != null)
+                        {
+                            var line = e.StepSlNo == forgeSlNo
+                                ? $"{opName}: the die is still with {S(holder, "JobCardNo")}"
+                                : $"{opName} on {S(mc, "MachineCode")} is still running for {S(holder, "JobCardNo")}";
+                            line += $" ({Q(D(holder, "ProcessedQty"))} of {Q(D(holder, "TargetQty"))} done).";
+                            if (!busy.Contains(line)) busy.Add(line);
+                        }
+                    }
 
                     rows.Add(new
                     {
@@ -272,6 +277,24 @@ namespace EMSAPI.Controllers
                         $"{Q(inspected)} pieces are already inspected, but only {Q(eligible)} would have reached step " +
                         $"{(insp == null ? "" : I(insp, "SlNo").ToString())}. Correct the inspection first.");
 
+                // ── Machine / die held by another job card ────────────────
+                // Checked last, so an override is asked only for an otherwise valid save.
+                if (busy.Count > 0)
+                {
+                    var message = string.Join(" ", busy);
+                    var reason = (r.OverrideReason ?? "").Trim();
+                    if (reason.Length < 5 || !await IsAdminOrManager(userNo))
+                        // data = "BUSY" lets the page offer an Admin / Manager the override.
+                        return Conflict(new
+                        {
+                            success = false,
+                            message = message + " Finish it first, or use a free machine (at forging, a free die).",
+                            data = "BUSY",
+                            statusCode = 409,
+                        });
+                    await Audit(r.MTransNo, $"Override on {jobNo}: {reason} [{message}]", userNo, subscID);
+                }
+
                 var json = JsonSerializer.Serialize(rows);
                 var result = await db.CallJobCardEntrySaveSP(r.MTransNo, false, json, null, userNo, subscID);
                 if (result.ID == 0) return ConflictResult(result.Message);
@@ -309,6 +332,47 @@ namespace EMSAPI.Controllers
         }
 
         /// <summary>
+        /// The other job card of this product that started the operation on this
+        /// machine (at the forging step: with this die, on any machine) and has
+        /// not yet processed its full quantity; null when it is free.
+        /// </summary>
+        private Task<Dictionary<string, object?>?> HolderOf(
+            Dictionary<string, object?> jc, int opNo, int machineNo, int entryDie, bool forging)
+        {
+            var cardDie = I(jc, "DieNo");
+            // Forging holds the die; any other operation holds the machine, and
+            // two job cards with different dies do not hold each other up.
+            var sameResource = forging
+                ? "AND (@D = 0 OR COALESCE(NULLIF(e.DieNo, 0), j.DieNo, 0) IN (0, @D))"
+                : "AND e.MachineNo = @Mc AND (@D = 0 OR ISNULL(j.DieNo, 0) IN (0, @D))";
+            return QueryOne($@"
+                SELECT TOP (1) j.JobCardNo, v.ProcessedQty, v.TargetQty
+                  FROM dbo.JobCardMst j
+                  JOIN dbo.VW_JobCardStep v ON v.JobCardTransNo = j.MTransNo AND v.OperationNo = @Op
+                   AND v.ProcessedQty > 0 AND v.ProcessedQty < v.TargetQty
+                  JOIN dbo.JobCardEntry e ON e.MTransNo = j.MTransNo AND e.StepSlNo = v.SlNo AND e.DeleteStatus = 'N'
+                 WHERE j.SubscID = @S AND j.PartNo = @P AND j.MTransNo <> @M AND j.DeleteStatus = 'N'
+                   {sameResource}
+                 ORDER BY j.MTransNo",
+                Int("@S", I(jc, "SubscID")), Int("@P", I(jc, "PartNo")), Int("@M", I(jc, "MTransNo")),
+                Int("@Op", opNo), Int("@Mc", machineNo),
+                Int("@D", forging && entryDie > 0 ? entryDie : cardDie));
+        }
+
+        private async Task<bool> IsAdminOrManager(int userNo)
+        {
+            var type = ((await db.UserMaster.AsNoTracking().Where(u => u.MTransNo == userNo)
+                .Select(u => u.UserType).FirstOrDefaultAsync()) ?? "").Trim().ToUpperInvariant();
+            return type == "ADMIN" || type == "MANAGER";
+        }
+
+        private Task<int> Audit(int jobCard, string reason, int userNo, int subscID) =>
+            db.Database.ExecuteSqlRawAsync(@"
+                INSERT INTO dbo.AuditLog (TableName, ModuleName, RecordID, ActionType, ChangeCount, Reason, ChangedBy, ChangedOn, SubscID)
+                VALUES ('JobCardEntry', 'Job Card Status', {0}, 'Update', 0, {1}, {2}, SYSDATETIME(), {3})",
+                jobCard.ToString(CultureInfo.InvariantCulture), Trunc(reason, 250), userNo, subscID);
+
+        /// <summary>
         /// A Completed job card (every piece through its last step — the
         /// VW_JobCardSummary rule) is locked: its output history feeds
         /// inspection, FG stock, die life and the plan. Only an ADMIN or a
@@ -319,17 +383,12 @@ namespace EMSAPI.Controllers
         {
             var st = await QueryOne("SELECT JobStatus FROM dbo.VW_JobCardSummary WHERE JobCardTransNo = @M", Int("@M", jobCard));
             if (st == null || S(st, "JobStatus") != "Completed") return null;
-            var type = ((await db.UserMaster.AsNoTracking().Where(u => u.MTransNo == userNo)
-                .Select(u => u.UserType).FirstOrDefaultAsync()) ?? "").Trim().ToUpperInvariant();
-            if (type != "ADMIN" && type != "MANAGER")
+            if (!await IsAdminOrManager(userNo))
                 return $"{jobNo} is Completed, so its production entries are locked. Only an Admin or a Manager can change them.";
             reason = (reason ?? "").Trim();
             if (reason.Length < 5)
                 return $"{jobNo} is Completed. Give a reason (at least 5 letters) for changing its production entries.";
-            await db.Database.ExecuteSqlRawAsync(@"
-                INSERT INTO dbo.AuditLog (TableName, ModuleName, RecordID, ActionType, ChangeCount, Reason, ChangedBy, ChangedOn, SubscID)
-                VALUES ('JobCardEntry', 'Job Card Status', {0}, 'Update', 0, {1}, {2}, SYSDATETIME(), {3})",
-                jobCard.ToString(CultureInfo.InvariantCulture), Trunc($"Reopen - {action} on Completed {jobNo}: {reason}", 250), userNo, subscID);
+            await Audit(jobCard, $"Reopen - {action} on Completed {jobNo}: {reason}", userNo, subscID);
             return null;
         }
 
