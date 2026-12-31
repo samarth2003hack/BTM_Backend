@@ -830,7 +830,7 @@ namespace EMSAPI.Controllers
 
         /// <summary>
         /// OrderAcceptance.html 4.4b: the number after the series' first three
-        /// characters ("AF 2526" -> 2526), else the year of the OA date.
+        /// characters ("AF 2526" -> 2526), else the financial year of the OA date.
         /// </summary>
         private static int DocYearFor(string series, DateTime docDate)
         {
@@ -838,7 +838,7 @@ namespace EMSAPI.Controllers
             var rest = s.Length > 3 ? s.Substring(3).Trim() : "";
             return int.TryParse(rest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n > 0
                 ? n
-                : docDate.Year;
+                : EMSAPI.Models.DocYears.Of(docDate);
         }
 
         //======================================================================

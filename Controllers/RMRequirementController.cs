@@ -91,7 +91,7 @@ namespace EMSAPI.Controllers
                 await using var tx = await db.Database.BeginTransactionAsync();
                 var head = await db.CallPurReqMstSP(new SP_PurReqMst
                 {
-                    DocSeries = series, DocYear = DateTime.Today.Year, DocDate = DateTime.Today, DocAmdNo = 0,
+                    DocSeries = series, DocYear = DocYears.Of(DateTime.Today), DocDate = DateTime.Today, DocAmdNo = 0,
                     ReqBy = S(user, "n"), ReqDept = "Production", Project = "Production Plan — RM Requirement",
                     DueDate = due, DocNotes = "Raised from RM Requirement for the short bar.", RFQReq = "N",
                     SystemIP = ClientIp, CreatedBy = UserNo, CreatedOn = DateTime.Now, LockStatus = "N", SubscID = SubscID,
