@@ -57,6 +57,8 @@ namespace EMSAPI.Controllers
                         plannedQty = planned, rate = x.Rate, jobCardNo = x.JobCardNo, forgedQty = forged,
                         actualStart = forgedDates.FirstOrDefault() ?? "", actualEnd = forgedDates.LastOrDefault() ?? "",
                         shortClosed = x.ShortClosed, remarks = x.Remarks,
+                        // SQL 97: "" = in the plan from the start; else why it was added after approval.
+                        addedReason = x.AddReason, addedOn = x.AddedOn,
                         forgedEarlyQty = early, rejectedQty = Math.Min(rejected, forged), forgeBy = x.ForgeBy, deliveryDate = x.DeliveryDate,
                     });
                 }

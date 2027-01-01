@@ -108,6 +108,23 @@ namespace EMSAPI.Models
         public int SubscID { get; set; }
     }
 
+    /// <summary>Production/ProductionPlan.html → POST api/ProductionPlan/AddOrders (SQL 97).
+    /// Preview = true works out the effect and saves nothing.</summary>
+    public class ProductionPlanAddOrdersRequest
+    {
+        public int MTransNo { get; set; }
+        public List<ProductionPlanJobDto>? Jobs { get; set; }
+        /// <summary>Urgent = before the jobs without a job card; Normal = last on the hammer.</summary>
+        public string? Position { get; set; }
+        public string? Reason { get; set; }
+        public string? Remarks { get; set; }
+        /// <summary>Optional: not before this day (bar due, die back ...).</summary>
+        public string? StartFrom { get; set; }
+        public bool Preview { get; set; }
+        public int UserNo { get; set; }
+        public int SubscID { get; set; }
+    }
+
     /// <summary>PurchaseReports/RMRequirementReport.html → POST api/RMRequirement/CreatePR (one row per bar).</summary>
     public class RMCreatePRLine
     {

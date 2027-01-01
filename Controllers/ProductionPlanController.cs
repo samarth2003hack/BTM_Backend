@@ -21,6 +21,7 @@ namespace EMSAPI.Controllers
     ///   POST FirmWeek?MTransNo=&WeekNo=&UserNo=&subscID=
     ///   POST ReleaseWeek?MTransNo=&WeekNo=&UserNo=&subscID=   makes the week's job cards
     ///   POST Reschedule                                 { mTransNo, jobSeq, fixedStart, daysRequired, reason, userNo }
+    ///   POST AddOrders                                  new jobs on an approved / released plan (preview or save, SQL 97)
     ///   GET  GetPendingLines?PlanMonth=&ExcludePlan=&subscID=
     ///   GET  GetPlanningParts/{subscID}
     ///   GET  GetPlanningRoutes/{subscID}
@@ -90,6 +91,9 @@ namespace EMSAPI.Controllers
                             source = l.Source, oaYear = l.OAYear, oaNo = l.OANo, oaId = l.OAID, grade = l.Grade,
                             planQty = l.PlanQty, rate = o?.Rate ?? l.Rate, reason = l.Reason, routeNo = l.RouteNo,
                             jobCardNo = jc?.No ?? "", forgedQty = jc?.Forged ?? 0,
+                            // SQL 97: rows come in running order; an added job says so.
+                            runSeq = plan.Jobs.IndexOf(j) + 1, addPosition = j.AddPosition, addReason = j.AddReason,
+                            addedOn = j.AddedOn, addedBy = j.AddedBy,
                         });
                     }
                 return OkResult(rows, rows.Count > 0 ? "Data found." : "No records found.");
@@ -245,36 +249,7 @@ namespace EMSAPI.Controllers
                 var info = await CalendarOf(plan.PlanMonth, data);
                 var week = info?.Weeks.FirstOrDefault(w => w.WeekNo == WeekNo);
                 if (week == null) return ConflictResult("Week " + WeekNo + " is not in the plan month's work calendar.");
-                var days = await StoredDays(MTransNo);
-
-                var cards = new List<object>();
-                foreach (var j in plan.Jobs.Where(j => j.PlanType == "Main"))
-                {
-                    var jobDates = j.Lines.SelectMany(l => days.TryGetValue((j.Seq, l.SlNo), out var m) ? m.Keys : Enumerable.Empty<string>())
-                                          .OrderBy(x => x, StringComparer.Ordinal).ToList();
-                    var start = jobDates.FirstOrDefault();
-                    if (start == null || string.CompareOrdinal(start, week.From) < 0 || string.CompareOrdinal(start, week.To) > 0) continue;
-                    foreach (var l in j.Lines)
-                    {
-                        var lineDates = days.TryGetValue((j.Seq, l.SlNo), out var lm)
-                            ? lm.Keys.OrderBy(x => x, StringComparer.Ordinal).ToList() : new List<string>();
-                        var o = l.Source == "OA" ? data.OALine(l.OAYear, l.OANo, l.OAID) : null;
-                        var bar = data.BarOf(j.PartNo, l.Grade);
-                        var route = l.RouteNo > 0 && data.Routes.ContainsKey(l.RouteNo) ? data.Routes[l.RouteNo] : data.RouteFor(j.PartNo, l.Grade, j.MachineNo);
-                        data.GradeNos.TryGetValue((j.PartNo, l.Grade.ToUpperInvariant()), out var gradeNo);
-                        cards.Add(new
-                        {
-                            jobSeq = j.Seq, lineSlNo = l.SlNo, jobDate = Today,
-                            oaYear = l.Source == "OA" ? l.OAYear : 0, oaNo = l.Source == "OA" ? l.OANo : 0,
-                            oaId = l.Source == "OA" ? l.OAID : 0, oaLinkNo = o?.TransSlNo ?? 0,
-                            partNo = j.PartNo, gradeNo, grade = l.Grade, routeNo = route?.RouteNo ?? 0, qty = l.PlanQty,
-                            rmPartNo = bar.RMPartNo, rmGradeNo = bar.RMGradeNo, rmGrade = bar.RMGrade,
-                            rmQty = Math.Round(l.PlanQty * bar.CutWt, 3, MidpointRounding.AwayFromZero), rmUnit = bar.Unit,
-                            plannedStart = lineDates.FirstOrDefault() ?? start, plannedEnd = lineDates.LastOrDefault() ?? jobDates.Last(),
-                            machineNo = j.MachineNo, dieNo = j.DieNo,
-                        });
-                    }
-                }
+                var cards = CardsOf(plan, data, await StoredDays(MTransNo), week);
                 var result = await db.CallProductionPlanReleaseSP(MTransNo, WeekNo, JsonSerializer.Serialize(cards), UserNo, ClientIp, subscID);
                 if (result.ID == 0 && !result.Message.Contains("released")) return ConflictResult(result.Message);
                 return OkResult($"OK^{result.ID}", result.Message);
@@ -297,6 +272,7 @@ namespace EMSAPI.Controllers
                 var data = await LoadPlanningData(subscID);
                 var info = await CalendarOf(plan.PlanMonth, data);
                 var before = BuildPlan(plan, info).Jobs[plan.Jobs.IndexOf(job)];
+                var oldStarts = JobSpans(plan, await StoredDays(req.MTransNo));
                 var fixedStart = (req.FixedStart ?? "").Split('T')[0];
                 DateTime? fixedDate = DateTime.TryParseExact(fixedStart, "yyyy-MM-dd", Inv, DateTimeStyles.None, out var fd) ? fd : null;
                 var fromText = (string.IsNullOrEmpty(before.StartDate) ? "—" : before.StartDate) + " · " + job.DaysRequired.ToString("0.##", Inv) + " d";
@@ -309,8 +285,195 @@ namespace EMSAPI.Controllers
                 if (result.ID == 0) { await tx.RollbackAsync(); return ConflictResult(result.Message); }
                 var days = await StoreDays(req.MTransNo, subscID);
                 if (days.ID == 0) { await tx.RollbackAsync(); return ConflictResult(days.Message); }
+                var late = await LateCards(req.MTransNo, subscID, oldStarts, new HashSet<int> { req.JobSeq }, req.UserNo);
+                if (late.Error != "") { await tx.RollbackAsync(); return ConflictResult(late.Error); }
                 await tx.CommitAsync();
-                return OkResult($"OK^{result.ID}", result.Message);
+                return OkResult($"OK^{result.ID}", result.Message + (late.Made > 0 ? $" {late.Made} job card(s) made - the job now starts in a released week." : ""));
+            }
+            catch (Exception ex) { return ErrorResult(ex); }
+        }
+
+        // ============================================================
+        // ADD ORDERS TO A RUNNING PLAN (SQL 97)
+        // ============================================================
+
+        /// <summary>
+        /// Puts new jobs on an Approved / Released plan without reopening it.
+        /// Existing jobs keep their number, setup and - once they have a job
+        /// card - their place. Urgent goes behind the last job with a job card
+        /// (or added urgent) on its hammer, Normal at the end; never before
+        /// today. A job starting in a released week gets its job card at once.
+        /// Preview returns the same answer and saves nothing.
+        /// </summary>
+        [HttpPost("AddOrders")]
+        public async Task<IActionResult> AddOrders([FromBody] ProductionPlanAddOrdersRequest req)
+        {
+            if (req == null || req.MTransNo <= 0) return BadRequestResult("Invalid plan.");
+            if (req.UserNo <= 0) return BadRequestResult("Invalid User.");
+            var urgent = req.Position == "Urgent";
+            if (!urgent && req.Position != "Normal") return BadRequestResult("Select the position.");
+            var adds = (req.Jobs ?? new()).Where(j => (j.Lines ?? new()).Count > 0).ToList();
+            if (adds.Count == 0) return BadRequestResult("Select at least one order.");
+            var reason = (req.Reason ?? "").Trim();
+            if (!req.Preview && reason == "") return BadRequestResult("Select the reason for adding.");
+            try
+            {
+                var subscID = req.SubscID > 0 ? req.SubscID : await PlanSubscID(req.MTransNo);
+                await using var tx = await db.Database.BeginTransactionAsync();
+                // One planner at a time: the free qty is checked and taken under this lock.
+                await Query("SELECT MTransNo FROM dbo.ProductionPlanMst WITH (UPDLOCK, HOLDLOCK) WHERE SubscID = @S", Int("@S", subscID));
+
+                var plans = await LoadPlans(subscID);
+                var plan = plans.FirstOrDefault(p => p.MTransNo == req.MTransNo);
+                if (plan == null) return NotFoundResult("Production plan not found.");
+                if (plan.PlanStatus != "Approved" && plan.PlanStatus != "Released")
+                    return ConflictResult(plan.PlanNo + " is " + plan.PlanStatus + " - orders are added this way only to an approved or released plan.");
+                var data = await LoadPlanningData(subscID);
+                var info = await CalendarOf(plan.PlanMonth, data);
+                if (info == null) return ConflictResult("The plan month has no Work Calendar.");
+
+                // First day an added job may run: today, or the day asked for.
+                var asked = (req.StartFrom ?? "").Split('T')[0];
+                var floor = string.CompareOrdinal(asked, Today) > 0 ? asked : Today;
+
+                var held = PlannedByOa(plans, data, 0);
+                var material = await MaterialStatusMap(data, plans);
+                var dies = await Query("SELECT MTransNo AS dieNo, PartNo AS partNo FROM dbo.DieMst WHERE SubscID = @S AND ISNULL(DeleteStatus, 'N') = 'N'", Int("@S", subscID));
+                var oldDays = JobSpans(plan, await StoredDays(plan.MTransNo));
+                var oldLate = plan.Jobs.Where(j => oldDays.TryGetValue(j.Seq, out var s) && IsLate(j, s.To, data)).Select(j => j.Seq).ToHashSet();
+                var next = I(await QueryOne("SELECT ISNULL(MAX(JobSeq), 0) AS n FROM dbo.ProductionPlanJob WHERE MTransNo = @P", Int("@P", plan.MTransNo)), "n");
+                next = Math.Max(next, data.JobCards.Where(c => c.PlanId == plan.MTransNo).Select(c => c.Seq).DefaultIfEmpty(0).Max());
+
+                var hadCard = (await Query("SELECT DISTINCT ISNULL(PlanJobSeq, 0) AS s FROM dbo.JobCardMst WHERE PlanID = @P AND SubscID = @S",
+                    Int("@P", plan.MTransNo), Int("@S", subscID))).Select(r => I(r, "s")).ToHashSet();
+
+                var added = new List<PlanJob>();
+                var taken = new Dictionary<string, double>();
+                foreach (var a in adds)
+                {
+                    var name = data.PartCode(a.PartNo) + " " + data.PartName(a.PartNo);
+                    var job = new PlanJob
+                    {
+                        Seq = ++next, PartNo = a.PartNo, DieNo = a.DieNo, MachineNo = a.MachineNo, DaysRequired = (double)a.DaysRequired,
+                        FixedStart = "", AddPosition = urgent ? "Urgent" : "Normal", AddReason = reason,
+                    };
+                    if (!data.Hammers.Any(h => h.MachineNo == a.MachineNo)) return ConflictResult(name + ": select the hammer.");
+                    if (!(info.RateOf(a.MachineNo) > 0)) return ConflictResult(name + ": " + data.HammerName(a.MachineNo) + " is not running this month.");
+                    if (!dies.Any(d => I(d, "dieNo") == a.DieNo && I(d, "partNo") == a.PartNo)) return ConflictResult(name + ": select a die of this part (Die Allocation).");
+                    if (a.DaysRequired <= 0) return ConflictResult(name + ": enter the days required.");
+                    foreach (var l in a.Lines!)
+                    {
+                        var o = data.OALine(l.OAYear, l.OANo, l.OAId);
+                        if (o == null || o.PartNo != a.PartNo) return ConflictResult($"OA {l.OAYear}/{l.OANo} line {l.OAId} is not a live order line of {name}.");
+                        var qty = (double)l.PlanQty;
+                        var text = $"OA {o.Label} line {o.OAID}";
+                        if (qty <= 0 || qty != Math.Floor(qty)) return ConflictResult(text + ": enter a whole plan qty above zero.");
+                        var pending = PendingOf(data, o);
+                        var used = (held.TryGetValue(o.Key, out var h) ? h.Qty : 0) + OnHandCards(data, o) + (taken.TryGetValue(o.Key, out var t) ? t : 0);
+                        var free = pending <= 0 ? 0 : Math.Max(0, pending + o.ExtraQty - used);
+                        if (qty > free + 0.0001)
+                            return ConflictResult($"{text}: only {free.ToString("0.##", Inv)} may be added ({pending.ToString("0.##", Inv)} pending, {used.ToString("0.##", Inv)} already on plans or job cards).");
+                        taken[o.Key] = (taken.TryGetValue(o.Key, out var t2) ? t2 : 0) + qty;
+                        // Its job card needs both, so ask now rather than at the release.
+                        var route = data.RouteFor(a.PartNo, o.Grade, a.MachineNo);
+                        if (route == null || route.HammerNo != a.MachineNo)
+                            return ConflictResult($"{name} {o.Grade} has no route on {data.HammerName(a.MachineNo)} - add it in Routing Chart, or pick another hammer.");
+                        var bar = data.BarOf(a.PartNo, o.Grade);
+                        if (bar.RMPartNo <= 0 || bar.RMGrade == "" || bar.CutWt <= 0)
+                            return ConflictResult($"{name} {o.Grade} has no raw material - add it in the Conversion BOM first.");
+                        job.Lines.Add(new PlanLine { SlNo = job.Lines.Count + 1, OAYear = o.OAYear, OANo = o.OANo, OAID = o.OAID, Grade = o.Grade,
+                            PlanQty = qty, Rate = o.Rate, RouteNo = route.RouteNo });
+                    }
+
+                    // Its place in the running order.
+                    var at = plan.Jobs.Count;
+                    if (urgent)
+                    {
+                        bool Mine(PlanJob j) => j.PlanType == "Main" && j.MachineNo == job.MachineNo;
+                        var behind = plan.Jobs.FindLastIndex(j => Mine(j) && (j.AddPosition == "Urgent" || HasCard(data, plan, j)));
+                        var ahead = plan.Jobs.FindIndex(behind + 1, j => Mine(j));
+                        if (ahead >= 0) at = ahead;
+                    }
+                    plan.Jobs.Insert(at, job);
+
+                    // Not before the floor day: hold it there when its turn comes earlier.
+                    var turn = BuildPlan(plan, info).Jobs[at];
+                    if (asked != "" || (turn.StartDate != "" && string.CompareOrdinal(turn.StartDate, floor) < 0))
+                    {
+                        var open = info.DatesOf(job.MachineNo).FirstOrDefault(d => string.CompareOrdinal(d, floor) >= 0);
+                        if (open == null) return ConflictResult($"{data.HammerName(job.MachineNo)} has no working day left in {plan.PlanMonth} - plan it in the next month.");
+                        job.FixedStart = open;
+                    }
+                    var done = BuildPlan(plan, info).Jobs[at];
+                    if (done.Overflow || done.StartDate == "")
+                        return ConflictResult($"{name} does not fit before the end of {plan.PlanMonth} on {data.HammerName(job.MachineNo)} - reduce the qty, pick another hammer, or plan it in the next month.");
+                    added.Add(job);
+                }
+                // A later insert can push an earlier one: check them all again.
+                var built = BuildPlan(plan, info);
+                foreach (var j in added)
+                    if (built.Jobs[plan.Jobs.IndexOf(j)].Overflow)
+                        return ConflictResult($"{data.PartCode(j.PartNo)} does not fit before the end of {plan.PlanMonth} on {data.HammerName(j.MachineNo)}.");
+
+                // What the planner is told.
+                string WeekOf(string d) { var w = info.WeekOfDate(d); return w <= 0 ? "" : "W" + w + " · " + (plan.Weeks.TryGetValue(w, out var st) ? st : "Open"); }
+                var addedRows = added.Select(j =>
+                {
+                    var b = built.Jobs[plan.Jobs.IndexOf(j)];
+                    var warn = new List<string>();
+                    if (IsLate(j, b.EndDate, data)) warn.Add("Ends after its forge-by date");
+                    if (data.Dies.TryGetValue(j.DieNo, out var die))
+                    {
+                        if (die.Status != "Ready") warn.Add("Die " + die.Status.ToLowerInvariant());
+                        if (die.Remaining > 0 && j.Lines.Sum(l => l.PlanQty) > die.Remaining) warn.Add("Die life left " + die.Remaining.ToString("0", Inv));
+                    }
+                    if (j.Lines.Any(l => material.TryGetValue(l.OAYear + "/" + l.OANo + "/" + l.OAID, out var ms) && (ms == "Not Available" || ms == "Partial")))
+                        warn.Add("Raw material short");
+                    if (plan.Jobs.Any(x => x != j && x.PlanType == "Main" && x.DieNo == j.DieNo && x.MachineNo != j.MachineNo && Overlap(built.Jobs[plan.Jobs.IndexOf(x)], b)))
+                        warn.Add("Die is on another hammer in these days");
+                    var week = info.WeekOfDate(b.StartDate);
+                    return new
+                    {
+                        jobSeq = j.Seq, partName = (data.PartCode(j.PartNo) + " – " + data.PartName(j.PartNo)), hammer = data.HammerName(j.MachineNo),
+                        startDate = b.StartDate, endDate = b.EndDate, week = WeekOf(b.StartDate),
+                        jobCardNow = plan.Weeks.TryGetValue(week, out var ws) && ws == "Released", warnings = warn,
+                    };
+                }).ToList();
+                var movedRows = plan.Jobs.Where(j => !added.Contains(j) && j.PlanType == "Main").Select(j =>
+                {
+                    var b = built.Jobs[plan.Jobs.IndexOf(j)];
+                    oldDays.TryGetValue(j.Seq, out var was);
+                    return new { j, b, from = was.From ?? "", to = was.To ?? "" };
+                }).Where(x => x.from != x.b.StartDate || x.to != x.b.EndDate).Select(x => new
+                {
+                    jobSeq = x.j.Seq, partName = data.PartCode(x.j.PartNo) + " – " + data.PartName(x.j.PartNo), hammer = data.HammerName(x.j.MachineNo),
+                    fromStart = x.from, fromEnd = x.to, toStart = x.b.StartDate, toEnd = x.b.EndDate,
+                    becomesLate = !oldLate.Contains(x.j.Seq) && (x.b.Overflow || IsLate(x.j, x.b.EndDate, data)), pastMonthEnd = x.b.Overflow,
+                    hasJobCard = HasCard(data, plan, x.j),
+                    // Same rule as LateCards: moved into a released week, and never had a job card.
+                    jobCardNow = x.from != "" && x.from != x.b.StartDate && !hadCard.Contains(x.j.Seq)
+                                 && plan.Weeks.TryGetValue(info.WeekOfDate(x.b.StartDate), out var mw) && mw == "Released",
+                }).ToList();
+                if (req.Preview) return OkResult(new { added = addedRows, moved = movedRows }, "Nothing saved yet.");
+
+                var jobsJson = JsonSerializer.Serialize(added.Select(j => new
+                {
+                    seq = j.Seq, partNo = j.PartNo, dieNo = j.DieNo, machineNo = j.MachineNo, daysRequired = j.DaysRequired, fixedStart = j.FixedStart,
+                    lines = j.Lines.Select(l => new { slNo = l.SlNo, oaYear = l.OAYear, oaNo = l.OANo, oaId = l.OAID, grade = l.Grade,
+                        planQty = l.PlanQty, rate = l.Rate, routeNo = l.RouteNo }),
+                }));
+                var orderJson = JsonSerializer.Serialize(plan.Jobs.Select((j, i) => new { seq = j.Seq, run = i + 1 }));
+                var remarks = (req.Remarks ?? "").Trim();
+                var result = await db.CallProductionPlanAddJobsSP(plan.MTransNo, jobsJson, orderJson, urgent ? "Urgent" : "Normal",
+                    reason.Length > 50 ? reason[..50] : reason, remarks.Length > 200 ? remarks[..200] : remarks, req.UserNo, subscID);
+                if (result.ID == 0) { await tx.RollbackAsync(); return ConflictResult(result.Message); }
+                var stored = await StoreDays(plan.MTransNo, subscID);
+                if (stored.ID == 0) { await tx.RollbackAsync(); return ConflictResult(stored.Message); }
+                var late = await LateCards(plan.MTransNo, subscID, oldDays, added.Select(j => j.Seq).ToHashSet(), req.UserNo);
+                if (late.Error != "") { await tx.RollbackAsync(); return ConflictResult(late.Error); }
+                await tx.CommitAsync();
+                return OkResult(new { added = addedRows, moved = movedRows, jobCardsMade = late.Made },
+                    result.Message + (late.Made > 0 ? $" {late.Made} job card(s) made." : ""));
             }
             catch (Exception ex) { return ErrorResult(ex); }
         }
@@ -344,6 +507,8 @@ namespace EMSAPI.Controllers
                         // SQL 90: the plan may carry this much above the order qty (part's Extra / Short Allowed %).
                         extraQty = o.ExtraQty,
                         plannedElsewhere = held.TryGetValue(o.Key, out var h) ? h.Qty : 0, rate = o.Rate,
+                        // Already on the floor on open hand-made job cards: not free to plan.
+                        onJobCards = OnHandCards(data, o),
                         materialStatus = mat.TryGetValue(o.Key, out var ms) ? ms : "",
                         orderType = o.CustomerMaterial ? "Job Work" : "Regular", priority = o.Priority,
                         forgeBy = ForgeBy(o.PlanDate, route?.PostForgeDays ?? 0),
@@ -516,6 +681,91 @@ namespace EMSAPI.Controllers
 
         private async Task<int> PlanSubscID(int planId) =>
             I(await QueryOne("SELECT SubscID FROM dbo.ProductionPlanMst WHERE MTransNo = @Id", Int("@Id", planId)), "SubscID");
+
+        /// <summary>First and last stored day of every job.</summary>
+        private static Dictionary<int, (string From, string To)> JobSpans(PlanHead plan, Dictionary<(int Seq, int Line), Dictionary<string, double>> days) =>
+            plan.Jobs.Select(j => (j.Seq, Dates: j.Lines.SelectMany(l => days.TryGetValue((j.Seq, l.SlNo), out var m) ? m.Keys : Enumerable.Empty<string>())
+                                                        .OrderBy(x => x, StringComparer.Ordinal).ToList()))
+                .Where(x => x.Dates.Count > 0).ToDictionary(x => x.Seq, x => (x.Dates[0], x.Dates[^1]));
+
+        private static bool HasCard(PlanningData data, PlanHead plan, PlanJob j) => data.JobCards.Any(c => c.PlanId == plan.MTransNo && c.Seq == j.Seq);
+
+        private static bool Overlap(BuiltJob a, BuiltJob b) => a.StartDate != "" && b.StartDate != "" &&
+            string.CompareOrdinal(a.StartDate, b.EndDate) <= 0 && string.CompareOrdinal(b.StartDate, a.EndDate) <= 0;
+
+        /// <summary>The job ends after the forge-by date of one of its order lines.</summary>
+        private static bool IsLate(PlanJob j, string end, PlanningData data) => end != "" && j.Lines.Any(l =>
+        {
+            var o = l.Source == "OA" ? data.OALine(l.OAYear, l.OANo, l.OAID) : null;
+            var by = o == null ? "" : ForgeBy(o.PlanDate, data.PostForgeDaysOf(j.PartNo, l.Grade, j.MachineNo));
+            return by != "" && string.CompareOrdinal(end, by) > 0;
+        });
+
+        /// <summary>The job cards of the MAIN jobs whose first planned day falls in a week (all such jobs, or only `only`).</summary>
+        private static List<object> CardsOf(PlanHead plan, PlanningData data, Dictionary<(int Seq, int Line), Dictionary<string, double>> days,
+            Week week, HashSet<int>? only = null)
+        {
+            var cards = new List<object>();
+            var spans = JobSpans(plan, days);
+            foreach (var j in plan.Jobs.Where(j => j.PlanType == "Main" && (only == null || only.Contains(j.Seq))))
+            {
+                if (!spans.TryGetValue(j.Seq, out var span) || string.CompareOrdinal(span.From, week.From) < 0 || string.CompareOrdinal(span.From, week.To) > 0) continue;
+                foreach (var l in j.Lines)
+                {
+                    var lineDates = days.TryGetValue((j.Seq, l.SlNo), out var lm)
+                        ? lm.Keys.OrderBy(x => x, StringComparer.Ordinal).ToList() : new List<string>();
+                    var o = l.Source == "OA" ? data.OALine(l.OAYear, l.OANo, l.OAID) : null;
+                    var bar = data.BarOf(j.PartNo, l.Grade);
+                    var route = l.RouteNo > 0 && data.Routes.ContainsKey(l.RouteNo) ? data.Routes[l.RouteNo] : data.RouteFor(j.PartNo, l.Grade, j.MachineNo);
+                    data.GradeNos.TryGetValue((j.PartNo, l.Grade.ToUpperInvariant()), out var gradeNo);
+                    cards.Add(new
+                    {
+                        jobSeq = j.Seq, lineSlNo = l.SlNo, jobDate = Today,
+                        oaYear = l.Source == "OA" ? l.OAYear : 0, oaNo = l.Source == "OA" ? l.OANo : 0,
+                        oaId = l.Source == "OA" ? l.OAID : 0, oaLinkNo = o?.TransSlNo ?? 0,
+                        partNo = j.PartNo, gradeNo, grade = l.Grade, routeNo = route?.RouteNo ?? 0, qty = l.PlanQty,
+                        rmPartNo = bar.RMPartNo, rmGradeNo = bar.RMGradeNo, rmGrade = bar.RMGrade,
+                        rmQty = Math.Round(l.PlanQty * bar.CutWt, 3, MidpointRounding.AwayFromZero), rmUnit = bar.Unit,
+                        plannedStart = lineDates.FirstOrDefault() ?? span.From, plannedEnd = lineDates.LastOrDefault() ?? span.To,
+                        machineNo = j.MachineNo, dieNo = j.DieNo,
+                    });
+                }
+            }
+            return cards;
+        }
+
+        /// <summary>
+        /// A week is released once, so a job added or moved into a released week
+        /// would never get its job card: make it now. Only jobs that are new or
+        /// whose start changed, and never one whose job card was deleted by hand.
+        /// `touched` = the jobs being added or moved; another job that had no
+        /// stored day is left alone, so its faults cannot block this one.
+        /// Runs inside the caller's transaction, after StoreDays.
+        /// </summary>
+        private async Task<(int Made, string Error)> LateCards(int planId, int subscID, Dictionary<int, (string From, string To)> before,
+            HashSet<int> touched, int userNo)
+        {
+            var plan = (await LoadPlans(subscID, planId)).First();
+            var released = plan.Weeks.Where(w => w.Value == "Released").Select(w => w.Key).ToHashSet();
+            if (released.Count == 0) return (0, "");
+            var data = await LoadPlanningData(subscID);
+            var info = await CalendarOf(plan.PlanMonth, data);
+            var days = await StoredDays(planId);
+            var had = (await Query("SELECT DISTINCT ISNULL(PlanJobSeq, 0) AS s FROM dbo.JobCardMst WHERE PlanID = @P AND SubscID = @S",
+                Int("@P", planId), Int("@S", subscID))).Select(r => I(r, "s")).ToHashSet();
+            var moved = JobSpans(plan, days).Where(x => !had.Contains(x.Key) && (before.TryGetValue(x.Key, out var b) ? b.From != x.Value.From : touched.Contains(x.Key)))
+                .Select(x => x.Key).ToHashSet();
+            var made = 0;
+            foreach (var week in (info?.Weeks ?? new List<Week>()).Where(w => released.Contains(w.WeekNo)))
+            {
+                var cards = CardsOf(plan, data, days, week, moved);
+                if (cards.Count == 0) continue;
+                var r = await db.CallProductionPlanReleaseSP(planId, week.WeekNo, JsonSerializer.Serialize(cards), userNo, ClientIp, subscID);
+                if (r.ID == 0) return (0, r.Message);
+                made += r.ID;
+            }
+            return (made, "");
+        }
 
         /// <summary>Works the plan's days out again and stores them (inside the caller's transaction).</summary>
         private async Task<(int ID, string Message)> StoreDays(int planId, int subscID)

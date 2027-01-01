@@ -100,6 +100,30 @@ namespace EMSAPI.Models
             return PlResult(id, msg);
         }
 
+        public async Task<(int ID, string Message)> CallProductionPlanAddJobsSP(int mTransNo, string jobsJson, string runOrderJson,
+            string position, string reason, string? remarks, int userNo, int subscID)
+        {
+            var (id, msg) = PlOutputs();
+            var p = new[]
+            {
+                id, msg,
+                new SqlParameter("@MTransNo", SqlDbType.Int) { Value = mTransNo },
+                new SqlParameter("@Jobs", SqlDbType.NVarChar, -1) { Value = jobsJson },
+                new SqlParameter("@RunOrder", SqlDbType.NVarChar, -1) { Value = runOrderJson },
+                new SqlParameter("@Position", SqlDbType.VarChar, 10) { Value = position },
+                new SqlParameter("@Reason", SqlDbType.VarChar, 50) { Value = reason },
+                new SqlParameter("@Remarks", SqlDbType.VarChar, 250) { Value = PlDbValue(remarks) },
+                new SqlParameter("@UserNo", SqlDbType.Int) { Value = userNo },
+                new SqlParameter("@SubscID", SqlDbType.Int) { Value = subscID },
+            };
+            await Database.ExecuteSqlRawAsync("""
+                EXEC dbo.SP_ProductionPlanAddJobs @ID = @ID OUTPUT, @MTransNo = @MTransNo, @Jobs = @Jobs, @RunOrder = @RunOrder,
+                     @Position = @Position, @Reason = @Reason, @Remarks = @Remarks, @UserNo = @UserNo, @SubscID = @SubscID,
+                     @Message = @Message OUTPUT
+                """, p);
+            return PlResult(id, msg);
+        }
+
         public async Task<(int ID, string Message)> CallProductionPlanDaysSP(int mTransNo, string daysJson, int subscID)
         {
             var (id, msg) = PlOutputs();

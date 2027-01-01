@@ -83,6 +83,8 @@ namespace EMSAPI.Controllers
         {
             public int Seq; public string PlanType = "Main"; public int PartNo, DieNo, MachineNo;
             public double DaysRequired; public string FixedStart = "", Remarks = "";
+            /// <summary>SQL 97: set on a job added after the plan was approved ("" = planned from the start).</summary>
+            public string AddPosition = "", AddReason = "", AddedOn = "", AddedBy = "";
             public List<PlanLine> Lines = new();
         }
 
@@ -370,14 +372,19 @@ namespace EMSAPI.Controllers
                 byId[I(r, "id")].Weeks[I(r, "weekNo")] = S(r, "status");
 
             foreach (var r in await Query($@"
-                SELECT MTransNo AS id, JobSeq AS seq, PlanType AS planType, PartNo AS partNo, ISNULL(DieNo, 0) AS dieNo,
-                       ISNULL(MachineNo, 0) AS machineNo, DaysRequired AS days, CONVERT(char(10), FixedStart, 23) AS fixedStart,
-                       ISNULL(Remarks, '') AS remarks
-                  FROM dbo.ProductionPlanJob WHERE MTransNo IN ({ids}) AND DeleteStatus = 'N' ORDER BY MTransNo, JobSeq"))
+                SELECT j.MTransNo AS id, j.JobSeq AS seq, j.PlanType AS planType, j.PartNo AS partNo, ISNULL(j.DieNo, 0) AS dieNo,
+                       ISNULL(j.MachineNo, 0) AS machineNo, j.DaysRequired AS days, CONVERT(char(10), j.FixedStart, 23) AS fixedStart,
+                       ISNULL(j.Remarks, '') AS remarks, ISNULL(j.AddPosition, '') AS addPosition, ISNULL(j.AddReason, '') AS addReason,
+                       CONVERT(char(10), j.AddedOn, 23) AS addedOn, ISNULL(u.UserId, '') AS addedBy
+                  FROM dbo.ProductionPlanJob j
+                  LEFT JOIN dbo.UserMaster u ON u.MTransNo = j.AddedBy
+                 -- SQL 97: RunSeq is the running order; JobSeq the identity the job cards point at.
+                 WHERE j.MTransNo IN ({ids}) AND j.DeleteStatus = 'N' ORDER BY j.MTransNo, ISNULL(j.RunSeq, j.JobSeq), j.JobSeq"))
                 byId[I(r, "id")].Jobs.Add(new PlanJob
                 {
                     Seq = I(r, "seq"), PlanType = S(r, "planType"), PartNo = I(r, "partNo"), DieNo = I(r, "dieNo"),
                     MachineNo = I(r, "machineNo"), DaysRequired = Dbl(r, "days"), FixedStart = S(r, "fixedStart"), Remarks = S(r, "remarks"),
+                    AddPosition = S(r, "addPosition"), AddReason = S(r, "addReason"), AddedOn = S(r, "addedOn"), AddedBy = S(r, "addedBy"),
                 });
 
             foreach (var r in await Query($@"
@@ -565,7 +572,7 @@ namespace EMSAPI.Controllers
         {
             public int Seq, LineNo, PartNo, MachineNo, OAId, RouteNo, DieNo; public string PartName = "", DieName = "", Hammer = "", Source = "",
                 OANo = "", OAText = "", Customer = "", Grade = "", BarText = "", BarKey = "", DeliveryDate = "", JobStart = "", JobEnd = "",
-                RouteName = "", JobCardNo = "", Remarks = "", ForgeBy = "", OAKey = "";
+                RouteName = "", JobCardNo = "", Remarks = "", ForgeBy = "", OAKey = "", AddReason = "", AddedOn = "";
             public double Rate, CutWt, PlanQty; public bool Overflow, ShortClosed, CustomerMaterial;
             public BarRow Bar = new();
             public Dictionary<string, double> Planned = new(), Forged = new(), Rejected = new();
@@ -635,6 +642,7 @@ namespace EMSAPI.Controllers
                         RouteNo = route?.RouteNo ?? l.RouteNo, RouteName = route?.Name ?? "",
                         ForgeBy = o != null ? ForgeBy(o.PlanDate, route?.PostForgeDays ?? 0) : "",
                         JobCardNo = jc?.No ?? "", CustomerMaterial = o?.CustomerMaterial ?? false,
+                        AddReason = j.AddReason, AddedOn = j.AddedOn,
                         Planned = planned,
                         Forged = jc?.ForgedByDate ?? new Dictionary<string, double>(),
                         Rejected = jc?.RejectedByDate ?? new Dictionary<string, double>(),
@@ -661,6 +669,15 @@ namespace EMSAPI.Controllers
             var done = Math.Max(o.Dispatched, GoodForged(data, o));
             return done >= o.MinQty ? 0 : Math.Max(0, o.Qty - done);
         }
+
+        /// <summary>
+        /// Pieces still to forge on open HAND-MADE job cards of an OA line. They
+        /// are already on the floor, so a plan may not take them again (a plan's
+        /// own cards are counted by PlannedByOa).
+        /// </summary>
+        protected static double OnHandCards(PlanningData data, OALineRow o) =>
+            data.JobCards.Where(j => j.PlanId <= 0 && j.OAYear == o.OAYear && j.OANo == o.OANo && j.OAID == o.OAID && j.Status != "Completed")
+                .Sum(j => Math.Max(0, j.Qty - j.Forged));
 
         protected static bool IsLivePlan(PlanHead p) =>
             p.PlanStatus != "Closed" && string.CompareOrdinal(LastOfMonth(p.PlanMonth), Today) >= 0;
