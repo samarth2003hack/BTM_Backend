@@ -544,30 +544,27 @@ namespace EMSAPI.Controllers
         }
 
         /// <summary>
-        /// The number the next invoice in a series + year + invoice type would
-        /// get — for display only. SP_STxnMst allocates the real DocNo itself
-        /// at insert (deleted invoices included, so a number is never reused).
+        /// The number the next invoice in a series + year would get — for
+        /// display only. Domestic and Export share one sequence (SQL 98).
+        /// SP_STxnMst allocates the real DocNo itself at insert (deleted
+        /// invoices included, so a number is never reused).
         /// </summary>
         [HttpGet("Mst/GetNextDocNo/{subscID}")]
         public async Task<IActionResult> MstGetNextDocNo(
             int subscID,
             [FromQuery] string docSeries = "",
-            [FromQuery] int docYear = 0,
-            [FromQuery] string invType = "")
+            [FromQuery] int docYear = 0)
         {
             if (subscID <= 0) return BadRequestResult("Invalid Subscription.");
             if (string.IsNullOrWhiteSpace(docSeries)) return BadRequestResult("Doc Series is required.");
             if (docYear <= 0) return BadRequestResult("Doc Year is required.");
-            if (string.IsNullOrWhiteSpace(invType)) return BadRequestResult("Invoice Type is required.");
 
             try
             {
                 var series = docSeries.Trim();
-                var type = invType.Trim();
                 var max = await db.STxnMst
                     .AsNoTracking()
-                    .Where(x => x.DocSeries == series && x.DocYear == docYear &&
-                                x.InvType == type && x.SubscID == subscID)
+                    .Where(x => x.DocSeries == series && x.DocYear == docYear && x.SubscID == subscID)
                     .MaxAsync(x => (int?)x.DocNo) ?? 0;
 
                 return OkResult(max + 1);
